@@ -7,6 +7,7 @@ from evaluation.baseline_eval import (
     _ground_truth_label,
     _map_signal_to_decision,
     _build_confusion_and_metrics,
+    _compute_strategy_returns,
 )
 
 
@@ -46,4 +47,14 @@ def test_build_confusion_and_metrics_basic():
     # HOLD is always correct; first BUY correct, second BUY incorrect, SELL correct
     # correct = 1 (BUY) + 1 (SELL) + 2 (HOLD) = 4
     assert abs(m["accuracy"] - 0.8) < 1e-9
+
+
+def test_compute_strategy_returns_buy_sell_hold_mapping():
+    decisions = ["BUY", "SELL", "HOLD"]
+    forward = [0.10, 0.05, 0.20]
+    r = _compute_strategy_returns(decisions, forward)
+    # BUY -> +0.10, SELL -> -0.05, HOLD -> 0.0
+    assert r["samples"] == 3
+    expected_mean = (0.10 - 0.05 + 0.0) / 3
+    assert abs(r["avg_return"] - expected_mean) < 1e-6
 

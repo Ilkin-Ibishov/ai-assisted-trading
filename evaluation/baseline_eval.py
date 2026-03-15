@@ -8,11 +8,12 @@ Usage:
 """
 
 import argparse
+import json
 import logging
 import math
 import random
 import sqlite3
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 from typing import Iterable, Literal
 
@@ -175,7 +176,39 @@ def _run_random_baseline(
     return _build_confusion_and_metrics(decisions, gts)
 
 
-def run_evaluation(split: str = "validate", ticker_subset: list[str] | None = None) -> dict:
+def _compute_strategy_returns(
+    decisions: list[Decision],
+    forward_returns: list[float],
+) -> dict:
+    """Naive per-sample returns: BUY → +r, SELL → -r, HOLD → 0."""
+    assert len(decisions) == len(forward_returns)
+    rets: list[float] = []
+    for d, r in zip(decisions, forward_returns):
+        if d == "BUY":
+            rets.append(r)
+        elif d == "SELL":
+            rets.append(-r)
+        else:
+            rets.append(0.0)
+
+    if not rets:
+        return {"samples": 0, "avg_return": 0.0, "stdev": 0.0}
+
+    mean_r = sum(rets) / len(rets)
+    variance = sum((x - mean_r) ** 2 for x in rets) / len(rets)
+    std = math.sqrt(variance)
+    return {
+        "samples": len(rets),
+        "avg_return": round(mean_r, 6),
+        "stdev": round(std, 6),
+    }
+
+
+def run_evaluation(
+    split: str = "validate",
+    ticker_subset: list[str] | None = None,
+    horizon_days: int = 5,
+) -> dict:
     cfg = load_config()
     db_path = _get_db_path(cfg)
     start_date, end_date = get_date_range(split)
@@ -185,7 +218,13 @@ def run_evaluation(split: str = "validate", ticker_subset: list[str] | None = No
     else:
         tickers = [t.strip().upper() for t in ticker_subset if t.strip()]
 
-    log.info("Running baseline evaluation: split=%s, %s to %s", split, start_date, end_date)
+    log.info(
+        "Running baseline evaluation: split=%s, %s to %s, horizon=%d",
+        split,
+        start_date,
+        end_date,
+        horizon_days,
+    )
 
     # Cache OHLCV per ticker
     ohlcv_cache: dict[str, pd.DataFrame | None] = {}
@@ -193,6 +232,11 @@ def run_evaluation(split: str = "validate", ticker_subset: list[str] | None = No
     baseline_decisions: list[Decision] = []
     llm_decisions: list[Decision] = []
     gts: list[int] = []
+    fwd_returns: list[float] = []
+
+    per_ticker_counts: dict[str, int] = defaultdict(int)
+    per_ticker_correct_baseline: dict[str, int] = defaultdict(int)
+    per_ticker_correct_llm: dict[str, int] = defaultdict(int)
 
     total_rows = 0
     skipped_missing_price = 0
@@ -213,17 +257,26 @@ def run_evaluation(split: str = "validate", ticker_subset: list[str] | None = No
             skipped_missing_price += 1
             continue
 
-        fwd = _compute_forward_return(df, trade_date, horizon_days=5)
+        fwd = _compute_forward_return(df, trade_date, horizon_days=horizon_days)
         if fwd is None:
             skipped_forward += 1
             continue
 
         indicators = TechnicalAnalyst._compute_indicators(_filter_ohlcv_before(df, trade_date))
         baseline = TechnicalAnalyst._compute_baseline(indicators)
+        llm_decision = _map_signal_to_decision(signal)
+        gt = _ground_truth_label(fwd)
 
         baseline_decisions.append(baseline)
-        llm_decisions.append(_map_signal_to_decision(signal))
-        gts.append(_ground_truth_label(fwd))
+        llm_decisions.append(llm_decision)
+        gts.append(gt)
+        fwd_returns.append(fwd)
+
+        per_ticker_counts[ticker] += 1
+        if _decision_correct(baseline, gt):
+            per_ticker_correct_baseline[ticker] += 1
+        if _decision_correct(llm_decision, gt):
+            per_ticker_correct_llm[ticker] += 1
 
     log.info(
         "Collected %d samples (skipped_missing_price=%d, skipped_forward=%d)",
@@ -236,10 +289,31 @@ def run_evaluation(split: str = "validate", ticker_subset: list[str] | None = No
     llm_metrics = _build_confusion_and_metrics(llm_decisions, gts) if gts else {}
     random_metrics = _run_random_baseline(gts) if gts else {}
 
+    baseline_returns = _compute_strategy_returns(baseline_decisions, fwd_returns) if fwd_returns else {}
+    llm_returns = _compute_strategy_returns(llm_decisions, fwd_returns) if fwd_returns else {}
+    random_returns = {}
+    if gts and fwd_returns:
+        rng = random.Random(42)
+        rnd_decisions = [rng.choice(["BUY", "SELL", "HOLD"]) for _ in gts]
+        random_returns = _compute_strategy_returns(rnd_decisions, fwd_returns)
+
+    per_ticker_summary: dict[str, dict] = {}
+    for t, n in per_ticker_counts.items():
+        if n < 10:
+            continue  # avoid tiny-sample noise
+        b_corr = per_ticker_correct_baseline.get(t, 0)
+        l_corr = per_ticker_correct_llm.get(t, 0)
+        per_ticker_summary[t] = {
+            "samples": n,
+            "baseline_accuracy": round(b_corr / n, 4),
+            "llm_accuracy": round(l_corr / n, 4),
+        }
+
     return {
         "split": split,
         "start_date": start_date,
         "end_date": end_date,
+        "horizon_days": horizon_days,
         "samples_total_rows": total_rows,
         "samples_used": len(gts),
         "skipped_missing_price": skipped_missing_price,
@@ -247,12 +321,22 @@ def run_evaluation(split: str = "validate", ticker_subset: list[str] | None = No
         "baseline": baseline_metrics,
         "llm": llm_metrics,
         "random": random_metrics,
+        "returns": {
+            "baseline": baseline_returns,
+            "llm": llm_returns,
+            "random": random_returns,
+        },
+        "per_ticker": per_ticker_summary,
     }
 
 
 def _print_report(metrics: dict) -> None:
     print("\n--- Baseline vs LLM Evaluation ---")
-    print(f"Split:        {metrics['split']} ({metrics['start_date']} to {metrics['end_date']})")
+    print(
+        f"Split:        {metrics['split']} "
+        f"({metrics['start_date']} to {metrics['end_date']}), "
+        f"horizon={metrics.get('horizon_days', 5)} business days"
+    )
     print(f"Rows scanned: {metrics['samples_total_rows']}")
     print(f"Samples used: {metrics['samples_used']}")
     print(f"  Skipped (no price):   {metrics['skipped_missing_price']}")
@@ -283,6 +367,44 @@ def _print_report(metrics: dict) -> None:
         print(f"  Baseline: {b_acc:.4f}")
         print(f"  Random:   {r_acc:.4f}")
 
+    returns = metrics.get("returns", {})
+    if returns:
+        print("\nNaive per-sample average return (BUY→+r, SELL→-r, HOLD→0):")
+        for name in ("baseline", "llm", "random"):
+            block = returns.get(name, {})
+            if block and block.get("samples", 0) > 0:
+                print(
+                    f"  {name.capitalize():8s}: "
+                    f"avg_return={block['avg_return']:.6f}, "
+                    f"stdev={block['stdev']:.6f}, "
+                    f"samples={block['samples']}"
+                )
+
+    per_ticker = metrics.get("per_ticker", {})
+    if per_ticker:
+        sorted_tickers = sorted(
+            per_ticker.items(),
+            key=lambda kv: kv[1]["baseline_accuracy"],
+            reverse=True,
+        )
+        top = sorted_tickers[:5]
+        bottom = sorted_tickers[-5:]
+        print("\nPer-ticker baseline accuracy (min 10 samples):")
+        if top:
+            print("  Top 5:")
+            for t, s in top:
+                print(
+                    f"    {t}: baseline={s['baseline_accuracy']:.4f}, "
+                    f"llm={s['llm_accuracy']:.4f}, samples={s['samples']}"
+                )
+        if bottom:
+            print("  Bottom 5:")
+            for t, s in bottom:
+                print(
+                    f"    {t}: baseline={s['baseline_accuracy']:.4f}, "
+                    f"llm={s['llm_accuracy']:.4f}, samples={s['samples']}"
+                )
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -299,12 +421,33 @@ def main() -> None:
         type=str,
         help="Optional comma-separated ticker subset (e.g. AAPL,MSFT)",
     )
+    parser.add_argument(
+        "--horizon",
+        type=int,
+        default=5,
+        help="Forward horizon in business days for returns (default: 5)",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=str,
+        help="Optional path to write full metrics JSON report",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
     subset = args.tickers.split(",") if args.tickers else None
-    metrics = run_evaluation(split=args.split, ticker_subset=subset)
+    metrics = run_evaluation(
+        split=args.split,
+        ticker_subset=subset,
+        horizon_days=args.horizon,
+    )
+
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+
     _print_report(metrics)
 
 
