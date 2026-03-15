@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI Trading Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            surface: '#0f1117',
+            panel: '#1a1d27',
+            border: '#2a2d3a',
+            muted: '#6b7280',
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    body { font-family: 'Courier New', ui-monospace, monospace; }
+    .spinner { border: 3px solid #2a2d3a; border-top-color: #3b82f6; border-radius: 50%;
+               width: 32px; height: 32px; animation: spin 0.8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .collapsible-content { max-height: 0; overflow: hidden; transition: max-height 0.3s ease-out; }
+    .collapsible-content.open { max-height: 2000px; }
+    .nav-link { transition: background-color 0.15s; }
+    .nav-link:hover { background-color: #2a2d3a; }
+    .nav-link.active { background-color: #1e3a5f; border-left: 3px solid #3b82f6; }
+  </style>
+</head>
+<body class="bg-surface text-gray-200 min-h-screen flex flex-col">
+
+  <!-- Kill Switch Banner -->
+  <div id="kill-banner" class="hidden bg-red-700 text-white text-center font-bold py-3 text-lg tracking-wide z-50">
+    KILL SWITCH ACTIVE &mdash; ALL TRADING HALTED
+  </div>
+
+  <!-- Loading Overlay -->
+  <div id="loading" class="hidden fixed inset-0 bg-black/40 z-40 flex items-center justify-center">
+    <div class="spinner"></div>
+  </div>
+
+  <div class="flex flex-1">
+    <!-- Sidebar -->
+    <nav id="sidebar" class="w-60 bg-panel border-r border-border flex flex-col flex-shrink-0 min-h-screen">
+      <div class="p-4 border-b border-border">
+        <h1 class="text-blue-400 font-bold text-sm tracking-widest">AI TRADING</h1>
+        <p class="text-muted text-xs mt-1">Dashboard v0.1</p>
+      </div>
+      <div class="flex-1 py-2">
+        <a onclick="navigate('universe')"  class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="universe">Universe</a>
+        <a onclick="navigate('pending')"   class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="pending">Pending Trades</a>
+        <a onclick="navigate('positions')" class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="positions">Positions</a>
+        <a onclick="navigate('history')"   class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="history">Trade History</a>
+        <a onclick="navigate('costs')"     class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="costs">API Costs</a>
+        <a onclick="navigate('health')"    class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="health">System Health</a>
+      </div>
+      <!-- Health indicators (always visible) -->
+      <div id="health-sidebar" class="p-4 border-t border-border text-xs space-y-1.5">
+        <div class="text-muted mb-2 font-bold tracking-wider">HEALTH</div>
+        <div id="h-claude"   class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-gray-600"></span> Claude API</div>
+        <div id="h-alpaca"   class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-gray-600"></span> Alpaca API</div>
+        <div id="h-yfinance" class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-gray-600"></span> yfinance</div>
+        <div id="h-data"     class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-gray-600"></span> Data fresh</div>
+      </div>
+    </nav>
+
+    <!-- Main Content -->
+    <main id="content" class="flex-1 p-6 overflow-auto">
+      <p class="text-muted">Loading&hellip;</p>
+    </main>
+  </div>
+
+<script>
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+let currentView = 'universe';
+let currentTicker = null;
+let pendingCountdownInterval = null;
+let autoRefreshInterval = null;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function showLoading() { document.getElementById('loading').classList.remove('hidden'); }
+function hideLoading() { document.getElementById('loading').classList.add('hidden'); }
+
+async function fetchJSON(url, opts = {}) {
+  showLoading();
+  try {
+    const res = await fetch(url, opts);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || res.statusText);
+    }
+    return await res.json();
+  } catch (e) {
+    console.error('fetchJSON error:', e);
+    throw e;
+  } finally {
+    hideLoading();
+  }
+}
+
+function signalIcon(sig) {
+  if (sig === 1)  return '<span title="Bullish">&#x1F7E2;</span>';
+  if (sig === -1) return '<span title="Bearish">&#x1F534;</span>';
+  return '<span title="Neutral">&#x26AA;</span>';
+}
+
+function pnlClass(val) {
+  if (val > 0) return 'text-green-400';
+  if (val < 0) return 'text-red-400';
+  return 'text-gray-400';
+}
+
+function fmt$(val) {
+  if (val == null) return '—';
+  return '$' + Number(val).toFixed(2);
+}
+
+function fmtPct(val) {
+  if (val == null) return '—';
+  return (Number(val) * 100).toFixed(2) + '%';
+}
+
+function tableWrap(headers, rows) {
+  const ths = headers.map(h => `<th class="px-3 py-2 text-left text-xs text-muted font-semibold tracking-wider border-b border-border">${h}</th>`).join('');
+  return `<table class="w-full text-sm"><thead><tr>${ths}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function tableRow(cells) {
+  return '<tr class="border-b border-border hover:bg-panel/60">' +
+    cells.map(c => `<td class="px-3 py-2 whitespace-nowrap">${c}</td>`).join('') + '</tr>';
+}
+
+function minutesUntil(isoStr) {
+  const diff = new Date(isoStr) - new Date();
+  return Math.max(0, Math.floor(diff / 60000));
+}
+
+function sectionTitle(text) {
+  return `<h2 class="text-lg font-bold text-gray-100 mb-4">${text}</h2>`;
+}
+
+// ---------------------------------------------------------------------------
+// Navigation
+// ---------------------------------------------------------------------------
+function navigate(view, extra) {
+  currentView = view;
+  if (extra) currentTicker = extra;
+  updateNavHighlight();
+  clearIntervals();
+  renderView();
+}
+
+function updateNavHighlight() {
+  document.querySelectorAll('.nav-link').forEach(el => {
+    el.classList.toggle('active', el.dataset.view === currentView);
+  });
+}
+
+function clearIntervals() {
+  if (pendingCountdownInterval) { clearInterval(pendingCountdownInterval); pendingCountdownInterval = null; }
+  if (autoRefreshInterval) { clearInterval(autoRefreshInterval); autoRefreshInterval = null; }
+}
+
+function renderView() {
+  const fns = {
+    universe: renderUniverse,
+    pending: renderPending,
+    positions: renderPositions,
+    ticker: renderTickerDetail,
+    history: renderHistory,
+    costs: renderCosts,
+    health: renderHealth,
+  };
+  (fns[currentView] || renderUniverse)();
+}
+
+// ---------------------------------------------------------------------------
+// Health sidebar + kill switch banner (polled on every navigate)
+// ---------------------------------------------------------------------------
+async function refreshHealth() {
+  try {
+    const data = await fetchJSON('/api/health');
+    const lc = data.latest_check;
+
+    const banner = document.getElementById('kill-banner');
+    if (lc && lc.kill_switch_on) {
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+
+    function dot(id, ok) {
+      const el = document.getElementById(id);
+      const span = el.querySelector('span');
+      span.className = 'w-2 h-2 rounded-full ' + (ok ? 'bg-green-400' : 'bg-red-500');
+    }
+    if (lc) {
+      dot('h-claude',   lc.claude_api_ok);
+      dot('h-alpaca',   lc.alpaca_api_ok);
+      dot('h-yfinance', lc.yfinance_ok);
+      dot('h-data',     lc.data_fresh);
+    }
+    return data;
+  } catch { return null; }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Universe
+// ---------------------------------------------------------------------------
+async function renderUniverse() {
+  refreshHealth();
+  const $c = document.getElementById('content');
+  try {
+    const data = await fetchJSON('/api/universe');
+    const signals = data.signals || [];
+
+    const grouped = {};
+    signals.forEach(s => {
+      if (!grouped[s.ticker]) grouped[s.ticker] = {};
+      grouped[s.ticker][s.agent] = s;
+    });
+
+    const tickers = Object.keys(grouped).sort();
+    let rows = '';
+    for (const tk of tickers) {
+      const agents = grouped[tk];
+      const news = agents.news || agents.news_analyst || {};
+      const tech = agents.technical || agents.technical_analyst || {};
+      const fund = agents.fundamentals || agents.fundamentals_analyst || {};
+
+      const avgConf = [news.confidence, tech.confidence, fund.confidence]
+        .filter(v => v != null);
+      const avg = avgConf.length ? (avgConf.reduce((a,b) => a+b, 0) / avgConf.length).toFixed(2) : '—';
+
+      rows += `<tr class="border-b border-border hover:bg-panel/60 cursor-pointer" onclick="navigate('ticker','${tk}')">
+        <td class="px-3 py-2 font-bold text-blue-400">${tk}</td>
+        <td class="px-3 py-2 text-center">${signalIcon(news.signal)}</td>
+        <td class="px-3 py-2 text-center">${signalIcon(tech.signal)}</td>
+        <td class="px-3 py-2 text-center">${signalIcon(fund.signal)}</td>
+        <td class="px-3 py-2 text-center">${avg}</td>
+        <td class="px-3 py-2 text-xs text-muted max-w-xs truncate">${news.summary || '—'}</td>
+      </tr>`;
+    }
+
+    if (!tickers.length) {
+      rows = `<tr><td colspan="6" class="px-3 py-8 text-center text-muted">No signals for ${data.trade_date}</td></tr>`;
+    }
+
+    $c.innerHTML = sectionTitle(`Universe &mdash; ${data.trade_date}`) +
+      tableWrap(['Ticker', 'News', 'Tech', 'Fund', 'Avg Conf', 'Summary'], rows);
+  } catch (e) {
+    $c.innerHTML = `<p class="text-red-400">Error loading universe: ${e.message}</p>`;
+  }
+
+  autoRefreshInterval = setInterval(() => { if (currentView === 'universe') renderUniverse(); }, 60000);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pending Trades
+// ---------------------------------------------------------------------------
+async function renderPending() {
+  refreshHealth();
+  const $c = document.getElementById('content');
+  try {
+    const data = await fetchJSON('/api/pending');
+    const trades = data.trades || [];
+
+    let rows = '';
+    for (const t of trades) {
+      const mins = minutesUntil(t.expires_at);
+      rows += tableRow([
+        `<span class="font-bold text-blue-400">${t.ticker}</span>`,
+        `<span class="${t.direction === 'BUY' ? 'text-green-400' : 'text-red-400'}">${t.direction}</span>`,
+        t.suggested_shares ?? '—',
+        fmt$(t.suggested_price),
+        t.conviction ?? '—',
+        t.confidence != null ? Number(t.confidence).toFixed(2) : '—',
+        `<span class="text-xs text-muted max-w-[200px] truncate inline-block">${t.primary_reason || '—'}</span>`,
+        `<span class="countdown" data-expires="${t.expires_at}">${mins}m</span>`,
+        `<button onclick="approveTrade(${t.id}, this)" class="approve-btn bg-green-700 hover:bg-green-600 text-white text-xs px-2 py-1 rounded mr-1">Approve</button>` +
+        `<button onclick="rejectTrade(${t.id}, this)" class="reject-btn bg-red-700 hover:bg-red-600 text-white text-xs px-2 py-1 rounded">Reject</button>`,
+      ]);
+    }
+
+    if (!trades.length) {
+      rows = `<tr><td colspan="9" class="px-3 py-8 text-center text-muted">No pending trades</td></tr>`;
+    }
+
+    $c.innerHTML = sectionTitle('Pending Trades') +
+      tableWrap(['Ticker', 'Dir', 'Shares', 'Price', 'Conv', 'Conf', 'Reason', 'Expires', 'Actions'], rows);
+
+    // Live countdown every second
+    pendingCountdownInterval = setInterval(() => {
+      document.querySelectorAll('.countdown').forEach(el => {
+        const mins = minutesUntil(el.dataset.expires);
+        el.textContent = mins > 0 ? mins + 'm' : 'EXPIRED';
+        if (mins <= 0) el.classList.add('text-red-400');
+      });
+    }, 1000);
+  } catch (e) {
+    $c.innerHTML = `<p class="text-red-400">Error loading pending trades: ${e.message}</p>`;
+  }
+}
+
+async function approveTrade(id, btn) {
+  btn.disabled = true;
+  btn.textContent = '...';
+  const row = btn.closest('tr');
+  row.querySelectorAll('button').forEach(b => { b.disabled = true; b.classList.add('opacity-50'); });
+  try {
+    const res = await fetchJSON(`/api/approve/${id}`, { method: 'POST' });
+    btn.textContent = res.success ? 'Done' : 'Failed';
+    btn.className = 'text-xs px-2 py-1 rounded ' + (res.success ? 'bg-green-900 text-green-300' : 'bg-red-900 text-red-300');
+  } catch (e) {
+    btn.textContent = 'Error';
+    btn.className = 'text-xs px-2 py-1 rounded bg-red-900 text-red-300';
+  }
+}
+
+async function rejectTrade(id, btn) {
+  btn.disabled = true;
+  btn.textContent = '...';
+  const row = btn.closest('tr');
+  row.querySelectorAll('button').forEach(b => { b.disabled = true; b.classList.add('opacity-50'); });
+  try {
+    const res = await fetchJSON(`/api/reject/${id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Rejected via dashboard' }),
+    });
+    btn.textContent = res.success ? 'Rejected' : 'Failed';
+    btn.className = 'text-xs px-2 py-1 rounded ' + (res.success ? 'bg-gray-700 text-gray-300' : 'bg-red-900 text-red-300');
+  } catch (e) {
+    btn.textContent = 'Error';
+    btn.className = 'text-xs px-2 py-1 rounded bg-red-900 text-red-300';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Positions
+// ---------------------------------------------------------------------------
+async function renderPositions() {
+  refreshHealth();
+  const $c = document.getElementById('content');
+  try {
+    const data = await fetchJSON('/api/positions');
+    const pos = data.positions || [];
+
+    let rows = '';
+    for (const p of pos) {
+      rows += tableRow([
+        `<span class="font-bold text-blue-400 cursor-pointer" onclick="navigate('ticker','${p.ticker}')">${p.ticker}</span>`,
+        fmt$(p.entry_price),
+        p.shares ?? '—',
+        fmt$(p.stop_price),
+        p.target_exit_date || '—',
+        p.trade_id ?? '—',
+      ]);
+    }
+
+    if (!pos.length) {
+      rows = `<tr><td colspan="6" class="px-3 py-8 text-center text-muted">No open positions</td></tr>`;
+    }
+
+    $c.innerHTML = sectionTitle('Open Positions') +
+      tableWrap(['Ticker', 'Entry', 'Shares', 'Stop', 'Target Exit', 'Trade ID'], rows);
+  } catch (e) {
+    $c.innerHTML = `<p class="text-red-400">Error loading positions: ${e.message}</p>`;
+  }
+
+  autoRefreshInterval = setInterval(() => { if (currentView === 'positions') renderPositions(); }, 60000);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Ticker Detail
+// ---------------------------------------------------------------------------
+async function renderTickerDetail() {
+  refreshHealth();
+  const $c = document.getElementById('content');
+  const tk = currentTicker;
+  if (!tk) { navigate('universe'); return; }
+
+  try {
+    const data = await fetchJSON(`/api/ticker/${tk}`);
+
+    // Decision header
+    const dec = data.decision;
+    let decisionHtml = '<p class="text-muted">No trader decision available</p>';
+    if (dec) {
+      const decColor = dec.decision === 'BUY' ? 'text-green-400' : dec.decision === 'SELL' ? 'text-red-400' : 'text-gray-400';
+      decisionHtml = `
+        <div class="flex items-center gap-4 mb-2">
+          <span class="text-2xl font-bold ${decColor}">${dec.decision}</span>
+          <span class="text-muted">Confidence: ${dec.confidence != null ? Number(dec.confidence).toFixed(2) : '—'}</span>
+          <span class="text-muted">Hold: ${dec.hold_days ?? '—'}d</span>
+        </div>
+        <p class="text-sm text-gray-300">${dec.primary_reason || ''}</p>`;
+    }
+
+    // Signals section
+    const signals = data.signals || [];
+    let signalRows = '';
+    for (const s of signals) {
+      signalRows += tableRow([
+        s.agent,
+        signalIcon(s.signal),
+        s.confidence != null ? Number(s.confidence).toFixed(2) : '—',
+        s.key_fact || '—',
+        `<span class="text-xs text-muted">${s.summary || '—'}</span>`,
+      ]);
+    }
+    if (!signals.length) signalRows = `<tr><td colspan="5" class="px-3 py-4 text-muted">No signals</td></tr>`;
+
+    // Researchers
+    const researchers = data.researchers || [];
+    const bull = researchers.find(r => r.side === 'bull');
+    const bear = researchers.find(r => r.side === 'bear');
+
+    function researcherBlock(label, r, colorClass) {
+      if (!r) return `<p class="text-muted text-sm">No ${label} thesis available</p>`;
+      return `
+        <div class="space-y-2 text-sm">
+          <div class="flex gap-4">
+            <span class="${colorClass} font-bold">Conviction: ${r.conviction ?? '—'}/10</span>
+            <span class="text-muted">Hold: ${r.suggested_hold_days ?? '—'}d</span>
+          </div>
+          <div><span class="text-muted">Thesis:</span> ${r.thesis || '—'}</div>
+          <div><span class="text-muted">Key Catalyst:</span> ${r.key_catalyst || '—'}</div>
+          <div><span class="text-muted">Rebuttal:</span> ${r.rebuttal || '—'}</div>
+          <div class="text-xs text-gray-500 mt-2">${r.reasoning || ''}</div>
+        </div>`;
+    }
+
+    $c.innerHTML = `
+      <div class="mb-6">
+        <button onclick="navigate('universe')" class="text-blue-400 hover:text-blue-300 text-sm mb-3 inline-block">&larr; Back to Universe</button>
+        <h2 class="text-xl font-bold text-gray-100">${tk} <span class="text-muted text-sm font-normal ml-2">${data.trade_date}</span></h2>
+      </div>
+
+      <div class="bg-panel border border-border rounded-lg p-4 mb-4">
+        ${decisionHtml}
+      </div>
+
+      ${collapsibleSection('Analyst Signals', tableWrap(['Agent', 'Signal', 'Conf', 'Key Fact', 'Summary'], signalRows))}
+      ${collapsibleSection('Bull Thesis', researcherBlock('bull', bull, 'text-green-400'))}
+      ${collapsibleSection('Bear Thesis', researcherBlock('bear', bear, 'text-red-400'))}
+      ${collapsibleSection('Trader Reasoning', `<p class="text-sm text-gray-300 whitespace-pre-wrap">${dec?.reasoning || 'No reasoning available'}</p>`)}
+    `;
+  } catch (e) {
+    $c.innerHTML = `<p class="text-red-400">Error loading ticker detail: ${e.message}</p>`;
+  }
+}
+
+function collapsibleSection(title, content) {
+  const id = 'cs-' + title.replace(/\s+/g, '-').toLowerCase();
+  return `
+    <div class="bg-panel border border-border rounded-lg mb-3">
+      <button onclick="toggleCollapsible('${id}')" class="w-full text-left px-4 py-3 flex items-center justify-between hover:bg-border/30 rounded-lg">
+        <span class="font-semibold text-sm text-gray-200">${title}</span>
+        <span id="${id}-arrow" class="text-muted transition-transform">&#9654;</span>
+      </button>
+      <div id="${id}" class="collapsible-content px-4 pb-4">
+        ${content}
+      </div>
+    </div>`;
+}
+
+function toggleCollapsible(id) {
+  const el = document.getElementById(id);
+  const arrow = document.getElementById(id + '-arrow');
+  el.classList.toggle('open');
+  if (el.classList.contains('open')) {
+    arrow.style.transform = 'rotate(90deg)';
+  } else {
+    arrow.style.transform = 'rotate(0deg)';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Health (full view)
+// ---------------------------------------------------------------------------
+async function renderHealth() {
+  const $c = document.getElementById('content');
+  try {
+    const data = await refreshHealth();
+    if (!data) { $c.innerHTML = '<p class="text-muted">Could not load health data</p>'; return; }
+
+    const lc = data.latest_check;
+    function statusBadge(ok) {
+      return ok
+        ? '<span class="bg-green-900 text-green-300 text-xs px-2 py-0.5 rounded">OK</span>'
+        : '<span class="bg-red-900 text-red-300 text-xs px-2 py-0.5 rounded">FAIL</span>';
+    }
+
+    let checksHtml = '<p class="text-muted">No health checks recorded yet</p>';
+    if (lc) {
+      checksHtml = `
+        <div class="grid grid-cols-2 gap-3 text-sm">
+          <div class="bg-panel border border-border rounded p-3">Claude API ${statusBadge(lc.claude_api_ok)}</div>
+          <div class="bg-panel border border-border rounded p-3">Alpaca API ${statusBadge(lc.alpaca_api_ok)}</div>
+          <div class="bg-panel border border-border rounded p-3">yfinance ${statusBadge(lc.yfinance_ok)}</div>
+          <div class="bg-panel border border-border rounded p-3">Data Fresh ${statusBadge(lc.data_fresh)}</div>
+        </div>
+        <div class="mt-3 text-xs text-muted">Last check: ${lc.ts || '—'}</div>
+        ${lc.notes ? `<div class="mt-1 text-xs text-muted">Notes: ${lc.notes}</div>` : ''}`;
+    }
+
+    const killStatus = lc && lc.kill_switch_on
+      ? '<span class="bg-red-700 text-white text-xs px-2 py-0.5 rounded font-bold">ACTIVE</span>'
+      : '<span class="bg-green-900 text-green-300 text-xs px-2 py-0.5 rounded">Inactive</span>';
+
+    $c.innerHTML = `
+      ${sectionTitle('System Health')}
+      <div class="space-y-4">
+        <div class="bg-panel border border-border rounded-lg p-4">
+          <h3 class="text-sm font-bold text-muted mb-3">CONFIGURATION</h3>
+          <div class="grid grid-cols-3 gap-3 text-sm">
+            <div>Auto Trade: <span class="font-bold ${data.auto_trade ? 'text-green-400' : 'text-gray-400'}">${data.auto_trade ? 'ON' : 'OFF'}</span></div>
+            <div>Broker: <span class="font-bold text-blue-400">${data.broker}</span></div>
+            <div>Paper Mode: <span class="font-bold ${data.paper_mode ? 'text-yellow-400' : 'text-red-400'}">${data.paper_mode ? 'YES' : 'LIVE'}</span></div>
+          </div>
+        </div>
+        <div class="bg-panel border border-border rounded-lg p-4">
+          <h3 class="text-sm font-bold text-muted mb-3">KILL SWITCH</h3>
+          <div class="flex items-center gap-4">
+            <span>Status: ${killStatus}</span>
+            ${lc && lc.kill_switch_on ? '<button onclick="resetKillSwitch()" class="bg-yellow-700 hover:bg-yellow-600 text-white text-xs px-3 py-1 rounded">Reset Kill Switch</button>' : ''}
+          </div>
+        </div>
+        <div class="bg-panel border border-border rounded-lg p-4">
+          <h3 class="text-sm font-bold text-muted mb-3">SERVICE STATUS</h3>
+          ${checksHtml}
+        </div>
+      </div>`;
+  } catch (e) {
+    $c.innerHTML = `<p class="text-red-400">Error loading health: ${e.message}</p>`;
+  }
+}
+
+async function resetKillSwitch() {
+  if (!confirm('Reset the kill switch and resume trading?')) return;
+  try {
+    await fetchJSON('/api/health/reset-kill-switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmed: true }),
+    });
+    renderHealth();
+  } catch (e) {
+    alert('Failed to reset kill switch: ' + e.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Trade History
+// ---------------------------------------------------------------------------
+async function renderHistory() {
+  refreshHealth();
+  const $c = document.getElementById('content');
+  try {
+    const data = await fetchJSON('/api/history');
+    const trades = data.trades || [];
+
+    let rows = '';
+    for (const t of trades) {
+      const dirColor = t.direction === 'BUY' ? 'text-green-400' : 'text-red-400';
+      const statusColor = t.status === 'OPEN' ? 'text-blue-400' : 'text-gray-400';
+      rows += `<tr class="border-b border-border hover:bg-panel/60">
+        <td class="px-3 py-2 font-bold text-blue-400 cursor-pointer" onclick="navigate('ticker','${t.ticker}')">${t.ticker}</td>
+        <td class="px-3 py-2 ${dirColor}">${t.direction}</td>
+        <td class="px-3 py-2 ${statusColor}">${t.status}</td>
+        <td class="px-3 py-2">${fmt$(t.entry_price)}</td>
+        <td class="px-3 py-2">${fmt$(t.exit_price)}</td>
+        <td class="px-3 py-2">${t.shares ?? '—'}</td>
+        <td class="px-3 py-2 ${pnlClass(t.pnl_usd)}">${fmt$(t.pnl_usd)}</td>
+        <td class="px-3 py-2 ${pnlClass(t.pnl_pct)}">${fmtPct(t.pnl_pct)}</td>
+        <td class="px-3 py-2 text-xs text-muted">${t.exit_reason || '—'}</td>
+      </tr>`;
+    }
+
+    if (!trades.length) {
+      rows = `<tr><td colspan="9" class="px-3 py-8 text-center text-muted">No trade history</td></tr>`;
+    }
+
+    $c.innerHTML = sectionTitle('Trade History') +
+      tableWrap(['Ticker', 'Dir', 'Status', 'Entry', 'Exit', 'Shares', 'PnL $', 'PnL %', 'Exit Reason'], rows);
+  } catch (e) {
+    $c.innerHTML = `<p class="text-red-400">Error loading history: ${e.message}</p>`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Cost Summary
+// ---------------------------------------------------------------------------
+async function renderCosts() {
+  refreshHealth();
+  const $c = document.getElementById('content');
+  try {
+    const data = await fetchJSON('/api/costs');
+    const pct = data.max_daily_usd > 0 ? Math.min(100, (data.today_usd / data.max_daily_usd) * 100) : 0;
+    const barColor = pct > 80 ? 'bg-red-500' : pct > 50 ? 'bg-yellow-500' : 'bg-green-500';
+
+    $c.innerHTML = `
+      ${sectionTitle('API Cost Summary')}
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+        ${costCard('Today', data.today_usd)}
+        ${costCard('This Week', data.week_usd)}
+        ${costCard('All Time', data.total_usd)}
+        ${costCard('Calls Today', data.calls_today, true)}
+      </div>
+      <div class="bg-panel border border-border rounded-lg p-4">
+        <div class="flex justify-between text-sm mb-2">
+          <span class="text-muted">Daily Budget Usage</span>
+          <span class="text-gray-300">${fmt$(data.today_usd)} / ${fmt$(data.max_daily_usd)}</span>
+        </div>
+        <div class="w-full bg-border rounded-full h-3">
+          <div class="${barColor} h-3 rounded-full transition-all" style="width: ${pct}%"></div>
+        </div>
+        <div class="text-right text-xs text-muted mt-1">${pct.toFixed(1)}%</div>
+      </div>`;
+  } catch (e) {
+    $c.innerHTML = `<p class="text-red-400">Error loading costs: ${e.message}</p>`;
+  }
+}
+
+function costCard(label, value, isCount = false) {
+  const display = isCount ? value : fmt$(value);
+  return `
+    <div class="bg-panel border border-border rounded-lg p-4">
+      <div class="text-muted text-xs font-bold tracking-wider mb-1">${label.toUpperCase()}</div>
+      <div class="text-xl font-bold text-gray-100">${display}</div>
+    </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Init
+// ---------------------------------------------------------------------------
+document.addEventListener('DOMContentLoaded', () => {
+  updateNavHighlight();
+  renderUniverse();
+});
+</script>
+</body>
+</html>

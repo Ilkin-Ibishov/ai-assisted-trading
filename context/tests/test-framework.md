@@ -1,0 +1,33 @@
+# Test Framework Rules
+
+## Framework and location
+- Use **pytest only**. No unittest, no nose, no other framework.
+- All test files go in `tests/`
+- Never make real network calls in any test
+- Mock at the boundary only: `_call_llm`, `yf.Ticker`, Alpaca clients
+- Use `pytest monkeypatch` or `unittest.mock.patch` — no third-party mocking libraries
+- Every mock LLM response must be a valid JSON string matching the exact output schema for that agent
+
+## Files to create
+
+| File | Purpose |
+|------|---------|
+| `tests/__init__.py` | Package init |
+| `tests/conftest.py` | Shared fixtures (see `test-conftest.md`) |
+| `tests/test_db.py` | Database tests (see `test-db.md`) |
+| `tests/test_config.py` | Config tests (see `test-config.md`) |
+| `tests/test_pipeline.py` | Pipeline/lookahead tests (see `test-pipeline.md`) |
+| `tests/test_analysts.py` | Analyst agent tests (see `test-analysts.md`) |
+| `tests/test_researchers.py` | Researcher agent tests (see `test-researchers.md`) |
+| `tests/fixtures/__init__.py` | Fixtures package init |
+| `tests/fixtures/sample_snapshot.json` | AAPL snapshot fixture (see `test-fixtures.md`) |
+| `tests/fixtures/sample_news.json` | News articles fixture (see `test-fixtures.md`) |
+
+## Implementation order
+
+1. `conftest.py` + fixture JSON files (all tests depend on these)
+2. `test_db.py` (simplest — no LLM mocking)
+3. `test_config.py` (config loading — no LLM mocking)
+4. `test_pipeline.py` (critical lookahead tests — no LLM mocking)
+5. `test_analysts.py` (complex — requires LLM mocking)
+6. `test_researchers.py` (complex — requires LLM mocking)

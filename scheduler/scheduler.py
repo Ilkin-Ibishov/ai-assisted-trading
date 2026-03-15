@@ -1,0 +1,330 @@
+"""
+scheduler.py — Job scheduler for the AI-assisted trading system.
+
+Registers three recurring jobs:
+    1. run_health_check  — 09:15 ET daily, probes all external services
+    2. morning_run       — 09:20 ET daily, runs the full agent pipeline
+    3. stop_loss_monitor — every 5 minutes, checks open positions during market hours
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import schedule
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+from config.loader import load_config
+from db.db import (
+    close_trade,
+    expire_stale_pending_trades,
+    get_latest_health_check,
+    get_open_positions,
+    init_db,
+    insert_health_check,
+)
+from execution.executor import execute_auto_trade, get_current_prices
+from pipeline.orchestrator import run_daily_pipeline
+from risk.risk_manager import check_stop_losses
+
+log = logging.getLogger(__name__)
+
+ET = ZoneInfo("America/New_York")
+_MARKET_OPEN = 9 * 60 + 30   # 09:30 in minutes
+_MARKET_CLOSE = 16 * 60       # 16:00 in minutes
+
+
+# ---------------------------------------------------------------------------
+# Health check
+# ---------------------------------------------------------------------------
+
+
+def run_health_check() -> dict:
+    """Probe all external services and record results to system_health.
+
+    Returns a dict of boolean statuses for each service.
+    """
+    log.info("Running health check")
+
+    claude_ok = _probe_claude()
+    alpaca_ok = _probe_alpaca()
+    yfinance_ok = _probe_yfinance()
+    data_fresh = _check_data_freshness()
+    disk_space_ok = _check_disk_space()
+    prompt_files_ok = _check_prompt_files()
+
+    prev = get_latest_health_check()
+    kill_switch_on = bool(prev and prev.get("kill_switch_on"))
+
+    notes = json.dumps({
+        "type": "scheduled health check",
+        "disk_space_ok": disk_space_ok,
+        "prompt_files_ok": prompt_files_ok,
+    })
+
+    insert_health_check(
+        claude_ok=int(claude_ok),
+        alpaca_ok=int(alpaca_ok),
+        yfinance_ok=int(yfinance_ok),
+        data_fresh=int(data_fresh),
+        kill_switch_on=int(kill_switch_on),
+        notes=notes,
+    )
+
+    log.info(
+        "Health check complete: claude=%s alpaca=%s yfinance=%s data=%s "
+        "disk=%s prompts=%s kill_switch=%s",
+        claude_ok, alpaca_ok, yfinance_ok, data_fresh,
+        disk_space_ok, prompt_files_ok, kill_switch_on,
+    )
+
+    return {
+        "claude_api_ok": claude_ok,
+        "alpaca_api_ok": alpaca_ok,
+        "yfinance_ok": yfinance_ok,
+        "data_fresh": data_fresh,
+        "disk_space_ok": disk_space_ok,
+        "prompt_files_ok": prompt_files_ok,
+        "kill_switch_on": kill_switch_on,
+    }
+
+
+def _probe_claude() -> bool:
+    try:
+        from agents.llm_provider.llm_factory import get_provider
+        get_provider("claude-haiku-4-5-20251001")
+        return True
+    except Exception as exc:
+        log.warning("Claude API probe failed: %s", exc)
+        return False
+
+
+def _probe_alpaca() -> bool:
+    try:
+        from execution.broker_factory import get_broker
+        get_broker().is_market_open()
+        return True
+    except Exception as exc:
+        log.warning("Alpaca API probe failed: %s", exc)
+        return False
+
+
+def _probe_yfinance() -> bool:
+    try:
+        import yfinance as yf
+        info = yf.Ticker("AAPL").info
+        return bool(info)
+    except Exception as exc:
+        log.warning("yfinance probe failed: %s", exc)
+        return False
+
+
+def _check_data_freshness() -> bool:
+    """Return True if at least one parquet file was modified within 48 hours."""
+    data_dir = Path(_PROJECT_ROOT) / "data" / "ohlcv"
+    if not data_dir.exists():
+        return False
+
+    now = datetime.now().timestamp()
+    cutoff = 48 * 3600
+    for pq in data_dir.glob("*.parquet"):
+        if now - pq.stat().st_mtime < cutoff:
+            return True
+
+    return False
+
+
+_MIN_DISK_BYTES = 500 * 1024 * 1024  # 500 MB
+
+
+def _check_disk_space() -> bool:
+    """Return True if free disk space on the project partition exceeds 500 MB."""
+    try:
+        usage = shutil.disk_usage(Path(_PROJECT_ROOT))
+        if usage.free < _MIN_DISK_BYTES:
+            log.warning(
+                "Low disk space: %d MB free (minimum 500 MB)",
+                usage.free // (1024 * 1024),
+            )
+            return False
+        return True
+    except OSError as exc:
+        log.warning("Disk space check failed: %s", exc)
+        return False
+
+
+def _check_prompt_files() -> bool:
+    """Return True if every prompt file referenced in config exists on disk."""
+    cfg = load_config()
+    prompts_dir = Path("prompts")
+    all_ok = True
+    for agent_key, version in cfg["prompts"].items():
+        path = prompts_dir / f"{version}.txt"
+        if not path.exists():
+            log.warning("Missing prompt file: %s (agent_key=%s)", path, agent_key)
+            all_ok = False
+    return all_ok
+
+
+# ---------------------------------------------------------------------------
+# Morning run
+# ---------------------------------------------------------------------------
+
+
+def morning_run() -> None:
+    """Execute the daily trading pipeline.
+
+    Runs a health check first and aborts if critical services are down.
+    """
+    trade_date = datetime.now(ET).strftime("%Y-%m-%d")
+    log.info("Morning run starting for %s", trade_date)
+
+    health = run_health_check()
+
+    if not health["claude_api_ok"]:
+        log.error("ABORT: Claude API is down — skipping morning run")
+        return
+
+    if not health["alpaca_api_ok"]:
+        log.error("ABORT: Alpaca API is down — skipping morning run")
+        return
+
+    if health["kill_switch_on"]:
+        log.error("ABORT: Kill switch is active — skipping morning run")
+        return
+
+    if not health["yfinance_ok"]:
+        log.warning("yfinance is down — fundamentals agent will degrade")
+
+    if not health["data_fresh"]:
+        log.warning("OHLCV data is stale — signals may use outdated prices")
+
+    if not health["disk_space_ok"]:
+        log.warning("Low disk space — log writes may fail")
+
+    if not health["prompt_files_ok"]:
+        log.warning("One or more prompt files missing — agent calls may fail")
+
+    expired_count = expire_stale_pending_trades()
+    if expired_count > 0:
+        log.info("Expired %d stale pending trades", expired_count)
+
+    try:
+        result = run_daily_pipeline(trade_date)
+        log.info("Morning run complete: %s", result.get("summary", "no summary"))
+    except Exception as exc:
+        log.error("Morning run failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Stop-loss monitor
+# ---------------------------------------------------------------------------
+
+
+def stop_loss_monitor() -> None:
+    """Check open positions against current prices and exit on stop-loss breach.
+
+    Only runs during market hours (09:30-16:00 ET).
+    """
+    now_et = datetime.now(ET)
+    minutes = now_et.hour * 60 + now_et.minute
+    if minutes < _MARKET_OPEN or minutes >= _MARKET_CLOSE:
+        return
+
+    positions = get_open_positions()
+    if not positions:
+        return
+
+    tickers = [p["ticker"] for p in positions]
+    prices = get_current_prices(tickers)
+    if not prices:
+        log.warning("Stop-loss monitor: could not fetch any prices")
+        return
+
+    triggered = check_stop_losses(positions, prices)
+
+    for ticker in triggered:
+        pos = next((p for p in positions if p["ticker"] == ticker), None)
+        if pos is None:
+            continue
+
+        trade_id = pos.get("trade_id")
+        current_price = prices.get(ticker)
+        if trade_id is None or current_price is None:
+            continue
+
+        result = execute_auto_trade(
+            ticker=ticker,
+            direction="SELL",
+            shares=pos["shares"],
+            price=current_price,
+            conviction=10,
+            confidence=1.0,
+            primary_reason=f"Stop-loss triggered at ${current_price:.2f}",
+            hold_days=1,
+            trader_decision_id=0,
+        )
+        if result.success:
+            close_trade(
+                trade_id,
+                exit_price=result.filled_price or current_price,
+                exit_reason="stop_loss",
+            )
+            log.warning(
+                "STOP-LOSS EXIT executed: %s at $%.2f",
+                ticker, result.filled_price or current_price,
+            )
+        else:
+            log.error(
+                "STOP-LOSS ORDER FAILED for %s: %s — position still open",
+                ticker, result.error,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Scheduler entrypoint
+# ---------------------------------------------------------------------------
+
+
+def start_scheduler() -> None:
+    """Register all jobs and run the schedule loop."""
+    cfg = load_config()
+    tz_name = cfg["scheduler"]["timezone"]
+    health_time = cfg["scheduler"]["health_check_time_et"]
+    run_time = cfg["scheduler"]["run_time_et"]
+
+    schedule.every().day.at(health_time, tz=tz_name).do(run_health_check)
+    schedule.every().day.at(run_time, tz=tz_name).do(morning_run)
+    schedule.every(5).minutes.do(stop_loss_monitor)
+
+    log.info(
+        "Scheduler started: health@%s ET, pipeline@%s ET, stop-loss every 5min",
+        health_time, run_time,
+    )
+
+    while True:
+        schedule.run_pending()
+        time.sleep(30)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    init_db()
+    start_scheduler()

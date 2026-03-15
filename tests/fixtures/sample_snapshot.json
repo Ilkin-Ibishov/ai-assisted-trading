@@ -1,0 +1,67 @@
+{
+  "ticker": "AAPL",
+  "trade_date": "2024-03-15",
+  "ohlcv_today": {
+    "date": "2024-03-14",
+    "open": 172.50,
+    "high": 174.00,
+    "low": 172.00,
+    "close": 173.00,
+    "volume": 41000000
+  },
+  "ohlcv_5d": [
+    {"date": "2024-03-08", "open": 170.00, "high": 171.50, "low": 169.50, "close": 170.50, "volume": 45000000},
+    {"date": "2024-03-11", "open": 172.00, "high": 173.00, "low": 171.00, "close": 172.50, "volume": 42000000},
+    {"date": "2024-03-12", "open": 173.00, "high": 174.00, "low": 172.00, "close": 173.50, "volume": 40000000},
+    {"date": "2024-03-13", "open": 172.00, "high": 172.50, "low": 170.50, "close": 171.00, "volume": 43000000},
+    {"date": "2024-03-14", "open": 172.50, "high": 174.00, "low": 172.00, "close": 173.00, "volume": 41000000}
+  ],
+  "ohlcv_20d": [
+    {"date": "2024-02-15", "open": 183.00, "high": 183.50, "low": 182.00, "close": 183.00, "volume": 40000000},
+    {"date": "2024-02-16", "open": 183.10, "high": 184.00, "low": 182.50, "close": 183.20, "volume": 38000000},
+    {"date": "2024-02-20", "open": 182.50, "high": 183.00, "low": 181.00, "close": 182.30, "volume": 42000000},
+    {"date": "2024-02-21", "open": 182.00, "high": 182.80, "low": 181.50, "close": 182.00, "volume": 36000000},
+    {"date": "2024-02-22", "open": 183.00, "high": 184.50, "low": 182.50, "close": 184.20, "volume": 45000000},
+    {"date": "2024-02-23", "open": 184.50, "high": 185.00, "low": 183.50, "close": 184.00, "volume": 39000000},
+    {"date": "2024-02-26", "open": 183.50, "high": 184.00, "low": 182.00, "close": 182.50, "volume": 37000000},
+    {"date": "2024-02-27", "open": 183.00, "high": 183.80, "low": 182.20, "close": 183.00, "volume": 41000000},
+    {"date": "2024-02-28", "open": 182.50, "high": 183.20, "low": 181.00, "close": 181.40, "volume": 44000000},
+    {"date": "2024-02-29", "open": 181.00, "high": 182.00, "low": 180.50, "close": 181.20, "volume": 48000000},
+    {"date": "2024-03-01", "open": 179.50, "high": 180.50, "low": 178.00, "close": 179.00, "volume": 52000000},
+    {"date": "2024-03-04", "open": 177.00, "high": 177.50, "low": 175.00, "close": 176.00, "volume": 55000000},
+    {"date": "2024-03-05", "open": 175.50, "high": 176.50, "low": 174.50, "close": 175.00, "volume": 50000000},
+    {"date": "2024-03-06", "open": 170.00, "high": 171.00, "low": 168.50, "close": 169.00, "volume": 65000000},
+    {"date": "2024-03-07", "open": 169.50, "high": 170.50, "low": 168.00, "close": 169.50, "volume": 58000000},
+    {"date": "2024-03-08", "open": 170.00, "high": 171.50, "low": 169.50, "close": 170.50, "volume": 45000000},
+    {"date": "2024-03-11", "open": 172.00, "high": 173.00, "low": 171.00, "close": 172.50, "volume": 42000000},
+    {"date": "2024-03-12", "open": 173.00, "high": 174.00, "low": 172.00, "close": 173.50, "volume": 40000000},
+    {"date": "2024-03-13", "open": 172.00, "high": 172.50, "low": 170.50, "close": 171.00, "volume": 43000000},
+    {"date": "2024-03-14", "open": 172.50, "high": 174.00, "low": 172.00, "close": 173.00, "volume": 41000000}
+  ],
+  "news": [
+    {
+      "headline": "Apple Vision Pro Expands to International Markets",
+      "summary": "Apple announced plans to bring the Vision Pro headset to several international markets in Q2 2024, starting with the UK, Australia, and Japan.",
+      "url": "https://example.com/apple-vision-pro-international",
+      "author": "Reuters",
+      "created_at": "2024-03-15T10:15:00Z",
+      "symbols": ["AAPL"]
+    },
+    {
+      "headline": "AAPL: Analysts Raise Price Targets Ahead of WWDC",
+      "summary": "Several Wall Street analysts have raised their price targets for Apple stock, citing strong iPhone 15 demand and anticipated AI features at WWDC 2024.",
+      "url": "https://example.com/aapl-price-target-raises",
+      "author": "Bloomberg",
+      "created_at": "2024-03-15T11:30:00Z",
+      "symbols": ["AAPL"]
+    },
+    {
+      "headline": "Apple Services Revenue Hits All-Time High in Latest Quarter",
+      "summary": "Apple's services segment generated record revenue in the most recent quarter, driven by growth in Apple Music, iCloud, and Apple TV+ subscriptions.",
+      "url": "https://example.com/apple-services-record",
+      "author": "CNBC",
+      "created_at": "2024-03-15T12:45:00Z",
+      "symbols": ["AAPL"]
+    }
+  ]
+}

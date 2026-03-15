@@ -1,0 +1,268 @@
+"""
+test_backtester.py — Unit tests for the historical backtest engine.
+
+Uses pipeline_fn dependency injection for all tests.
+Never calls real agents or APIs.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+from backtest.backtester import (
+    run_backtest,
+    evaluate_targets,
+    generate_trading_days,
+    compute_sharpe_ratio,
+    compute_max_drawdown,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+_RISING_PRICES = {
+    "2024-01-03": 168.0, "2024-01-04": 169.0, "2024-01-05": 170.0,
+    "2024-01-08": 171.0, "2024-01-09": 172.0, "2024-01-10": 173.0,
+    "2024-01-11": 174.0, "2024-01-12": 175.0,
+}
+
+_CRASHING_PRICES = {
+    "2024-01-03": 168.0, "2024-01-04": 169.0, "2024-01-05": 170.0,
+    "2024-01-08": 160.0, "2024-01-09": 159.0, "2024-01-10": 158.0,
+    "2024-01-11": 157.0, "2024-01-12": 156.0,
+}
+
+
+def _make_ohlcv_df(prices: dict[str, float]) -> pd.DataFrame:
+    dates = [pd.Timestamp(d) for d in sorted(prices.keys())]
+    closes = [prices[d.strftime("%Y-%m-%d")] for d in dates]
+    return pd.DataFrame(
+        {"open": closes, "high": closes, "low": closes,
+         "close": closes, "volume": [50_000_000] * len(closes)},
+        index=dates,
+    )
+
+
+def _test_config(**overrides) -> dict:
+    cfg = {
+        "universe": {"tickers": ["AAPL"]},
+        "backtest": {
+            "train_start": "2024-01-08", "train_end": "2024-01-12",
+            "validate_start": "2024-01-08", "validate_end": "2024-01-12",
+            "test_start": "2024-01-08", "test_end": "2024-01-12",
+            "commission": 0.005,
+        },
+        "risk": {
+            "max_position_pct": 0.05, "max_portfolio_exposure": 0.30,
+            "stop_loss_pct": 0.04, "kill_switch_drawdown": 0.15,
+            "earnings_proximity_days": 14, "earnings_size_reduction": 0.50,
+            "min_conviction_to_trade": 5,
+        },
+        "conviction_sizing": {
+            "high_threshold": 8, "high_pct": 0.04,
+            "medium_threshold": 6, "medium_pct": 0.02, "low_pct": 0.01,
+        },
+        "performance_targets": {
+            "min_sharpe": 1.0, "max_drawdown": -0.15, "min_win_rate": 0.52,
+        },
+        "dashboard": {"auto_trade": False},
+    }
+    for key, val in overrides.items():
+        if isinstance(val, dict) and key in cfg:
+            cfg[key].update(val)
+        else:
+            cfg[key] = val
+    return cfg
+
+
+def _make_mock_pipeline(
+    decision: str = "BUY",
+    confidence: float = 0.72,
+    hold_days: int = 5,
+    approved: bool | None = None,
+):
+    """Return a callable matching the pipeline_fn signature."""
+    if approved is None:
+        approved = decision in ("BUY", "SELL")
+
+    def _pipeline(ticker, trade_date, snapshot, regime, portfolio,
+                  open_positions, *, agents=None):
+        entry = snapshot.get("ohlcv_today", {}).get("close", 170.0)
+        stop = round(entry * 0.96, 2) if decision == "BUY" else round(entry * 1.04, 2)
+        return {
+            "ticker": ticker, "trade_date": trade_date, "status": "complete",
+            "decision": {
+                "decision": decision, "confidence": confidence,
+                "hold_days": hold_days, "primary_reason": "test",
+                "reasoning": "test",
+            },
+            "risk": {
+                "approved": approved,
+                "rejection_reason": None if approved else "test",
+                "approved_shares": 10 if approved else None,
+                "stop_price": stop if approved else None,
+                "notes": "test",
+            },
+        }
+    return _pipeline
+
+
+def _run_test_backtest(
+    *, pipeline_fn, prices, snapshot_close=170.0,
+    config_overrides=None, split="validate",
+):
+    """Set up all mocks and run backtest."""
+    cfg = _test_config(**(config_overrides or {}))
+    ohlcv_df = _make_ohlcv_df(prices)
+
+    def _snapshot(ticker, trade_date):
+        return {
+            "ticker": ticker, "trade_date": trade_date,
+            "ohlcv_today": {"close": snapshot_close},
+            "news": [],
+        }
+
+    with patch("backtest.backtester.load_config", return_value=cfg), \
+         patch("backtest.backtester.get_daily_snapshot", side_effect=_snapshot), \
+         patch("backtest.backtester.compute_market_regime", return_value="NEUTRAL"), \
+         patch("backtest.backtester._create_agents", return_value={}), \
+         patch("backtest.backtester.load_ohlcv", return_value=ohlcv_df):
+        return run_backtest(split=split, pipeline_fn=pipeline_fn)
+
+
+# ═══════════════════════════════════════════════════════════════
+# Determinism
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_mock_pipeline_produces_deterministic_results():
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    r1 = _run_test_backtest(pipeline_fn=pipeline, prices=_RISING_PRICES)
+    r2 = _run_test_backtest(pipeline_fn=pipeline, prices=_RISING_PRICES)
+    assert r1["metrics"]["total_return_pct"] == r2["metrics"]["total_return_pct"]
+    assert r1["metrics"]["total_trades"] == r2["metrics"]["total_trades"]
+
+
+# ═══════════════════════════════════════════════════════════════
+# Portfolio exposure
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_all_buy_signals_increases_portfolio_exposure():
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=5)
+    result = _run_test_backtest(pipeline_fn=pipeline, prices=_RISING_PRICES)
+    assert result["metrics"]["total_trades"] >= 1
+
+
+# ═══════════════════════════════════════════════════════════════
+# Exit reasons
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_stop_loss_exits_are_counted():
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=10)
+    result = _run_test_backtest(
+        pipeline_fn=pipeline, prices=_CRASHING_PRICES, snapshot_close=170.0,
+    )
+    exits = [t["exit_reason"] for t in result["trades"]]
+    assert "stop_loss" in exits
+
+
+def test_hold_days_expiry_exits_are_counted():
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    result = _run_test_backtest(
+        pipeline_fn=pipeline, prices=_RISING_PRICES, snapshot_close=170.0,
+    )
+    exits = [t["exit_reason"] for t in result["trades"]]
+    has_hold_days = "hold_days" in exits or "backtest_end" in exits
+    assert has_hold_days
+
+
+# ═══════════════════════════════════════════════════════════════
+# Metric types and bounds
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_sharpe_ratio_is_float():
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    result = _run_test_backtest(pipeline_fn=pipeline, prices=_RISING_PRICES)
+    sr = result["metrics"]["sharpe_ratio"]
+    assert isinstance(sr, float)
+    assert not (sr != sr)  # not NaN
+
+
+def test_max_drawdown_is_negative_or_zero():
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    result = _run_test_backtest(pipeline_fn=pipeline, prices=_CRASHING_PRICES,
+                                snapshot_close=170.0)
+    assert result["metrics"]["max_drawdown_pct"] <= 0.0
+
+
+def test_win_rate_between_0_and_1():
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    result = _run_test_backtest(pipeline_fn=pipeline, prices=_RISING_PRICES)
+    wr = result["metrics"]["win_rate"]
+    assert 0.0 <= wr <= 1.0
+
+
+# ═══════════════════════════════════════════════════════════════
+# Commission impact
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_commission_reduces_total_return():
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+
+    r_with = _run_test_backtest(
+        pipeline_fn=pipeline, prices=_RISING_PRICES,
+        config_overrides={"backtest": {
+            "validate_start": "2024-01-08", "validate_end": "2024-01-12",
+            "commission": 0.005,
+        }},
+    )
+    r_without = _run_test_backtest(
+        pipeline_fn=pipeline, prices=_RISING_PRICES,
+        config_overrides={"backtest": {
+            "validate_start": "2024-01-08", "validate_end": "2024-01-12",
+            "commission": 0.0,
+        }},
+    )
+    assert r_without["metrics"]["total_return_pct"] >= r_with["metrics"]["total_return_pct"]
+
+
+# ═══════════════════════════════════════════════════════════════
+# Target evaluation
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_evaluate_targets_fails_on_bad_sharpe():
+    bad = {"sharpe_ratio": 0.3, "max_drawdown_pct": -8.0, "win_rate": 0.55}
+    targets = evaluate_targets(bad)
+    assert targets["min_sharpe"]["pass"] is False
+    assert targets["max_drawdown"]["pass"] is True
+    assert targets["min_win_rate"]["pass"] is True
+
+
+# ═══════════════════════════════════════════════════════════════
+# All positions closed
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_all_positions_closed_at_end():
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=100)
+    result = _run_test_backtest(pipeline_fn=pipeline, prices=_RISING_PRICES)
+    assert result["metrics"]["total_trades"] >= 1
+    for trade in result["trades"]:
+        assert "exit_date" in trade
+        assert trade["exit_reason"] in ("hold_days", "stop_loss", "backtest_end")

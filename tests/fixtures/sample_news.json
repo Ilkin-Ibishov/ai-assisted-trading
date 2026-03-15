@@ -1,0 +1,26 @@
+[
+  {
+    "headline": "Apple Vision Pro Expands to International Markets",
+    "summary": "Apple announced plans to bring the Vision Pro headset to several international markets in Q2 2024, starting with the UK, Australia, and Japan.",
+    "url": "https://example.com/apple-vision-pro-international",
+    "author": "Reuters",
+    "created_at": "2024-03-15T10:15:00Z",
+    "symbols": ["AAPL"]
+  },
+  {
+    "headline": "AAPL: Analysts Raise Price Targets Ahead of WWDC",
+    "summary": "Several Wall Street analysts have raised their price targets for Apple stock, citing strong iPhone 15 demand and anticipated AI features at WWDC 2024.",
+    "url": "https://example.com/aapl-price-target-raises",
+    "author": "Bloomberg",
+    "created_at": "2024-03-15T11:30:00Z",
+    "symbols": ["AAPL"]
+  },
+  {
+    "headline": "Apple Services Revenue Hits All-Time High in Latest Quarter",
+    "summary": "Apple's services segment generated record revenue in the most recent quarter, driven by growth in Apple Music, iCloud, and Apple TV+ subscriptions.",
+    "url": "https://example.com/apple-services-record",
+    "author": "CNBC",
+    "created_at": "2024-03-15T12:45:00Z",
+    "symbols": ["AAPL"]
+  }
+]
