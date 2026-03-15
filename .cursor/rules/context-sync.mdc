@@ -12,7 +12,7 @@ alwaysApply: true
 2. Update affected context files to match the new reality
 3. If a new subsystem was added that has no context file, create one
 
-## Context file inventory (9 modules + test specs)
+## Context file inventory (10 modules + test specs)
 
 | File | Covers |
 |------|--------|
@@ -25,6 +25,7 @@ alwaysApply: true
 | `context/llm_providers.md` | Provider factory, import isolation, model selection flags |
 | `context/llm_cache.md` | Cache key, flags, cost estimates, neutral signal gate |
 | `context/known_limitations.md` | Survivorship bias, fundamentals lookahead, model inconsistency |
+| `context/evaluation.md` | Evaluation harnesses (baseline vs LLM, trader vs returns) |
 | `context/tests/` | 9 test specification files (update when test structure changes) |
 
 ## What triggers a context update
@@ -38,6 +39,7 @@ alwaysApply: true
 - New LLM provider or model → update `llm_providers.md`
 - Cache logic change → update `llm_cache.md`
 - New known limitation discovered → update `known_limitations.md`
+- New evaluation harness or change in evaluation logic → update `evaluation.md`
 
 ## Rules
 

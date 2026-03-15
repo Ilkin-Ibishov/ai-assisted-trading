@@ -13,11 +13,16 @@ import logging
 import math
 import random
 import sqlite3
+import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Iterable, Literal
 
 import pandas as pd
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 from backtest.backtester import get_date_range
 from config.loader import load_config
