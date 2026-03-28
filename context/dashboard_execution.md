@@ -18,7 +18,7 @@
 ### Mode toggle
 - Manual approval (default, always start here)
 - Fully automated (only enable after 50+ validated paper trades)
-- Stored in config.yaml: `dashboard.auto_trade: false`
+- Stored in config.yaml: `dashboard.auto_trade` — when **true**, `process_single_ticker` calls `execute_auto_trade()` (Alpaca paper/live per `execution.broker`); no dashboard approval step. Finnhub is **news only** (`data.news_provider`); it does **not** replace Alpaca for orders. Use `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` in `.env` for the broker.
 
 ### FastAPI routes (dashboard/main.py)
 ```python

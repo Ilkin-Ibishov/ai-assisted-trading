@@ -7,7 +7,7 @@ Execution order per ticker:
     3. Two researchers (bull, bear) synthesize analyst outputs
     4. Trader weighs both theses → BUY / SELL / HOLD
     5. Risk manager approves or rejects with position sizing
-    6. Trade execution (if approved and auto_trade is enabled)
+    6. Broker execution via execute_auto_trade (if approved and auto_trade is enabled)
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ from db.db import (
     insert_portfolio_snapshot,
     insert_researcher_output,
     insert_trader_decision,
-    open_trade,
 )
+from execution.executor import execute_auto_trade
 from pipeline.pipeline import get_daily_snapshot, load_ohlcv, _filter_ohlcv_before
 from risk.risk_manager import PortfolioState, evaluate_trade, check_kill_switch
 
@@ -246,24 +246,38 @@ def process_single_ticker(
     result["risk"] = asdict(risk_result)
 
     # --- Stage 5: Execute (if approved) --------------------------------------
+    # When auto_trade is on, place a real broker order via execute_auto_trade
+    # (Alpaca paper/live per config); it persists open_trade + Telegram on success.
 
     if risk_result.approved and cfg["dashboard"]["auto_trade"]:
-        trade_id = open_trade(
+        exec_result = execute_auto_trade(
             ticker=ticker,
             direction=trader_output.decision,
-            entry_price=entry_price,
             shares=risk_result.approved_shares,
-            hold_days_target=trader_output.hold_days,
-            stop_price=risk_result.stop_price,
+            price=entry_price,
+            conviction=winning_conviction,
+            confidence=trader_output.confidence,
+            primary_reason=trader_output.primary_reason or "",
+            hold_days=trader_output.hold_days,
             trader_decision_id=trader_decision_id,
-            alpaca_order_id="",
         )
-        result["trade_id"] = trade_id
-        log.info(
-            "TRADE OPENED: %s %s %d shares @ $%.2f (stop $%.2f)",
-            trader_output.decision, ticker,
-            risk_result.approved_shares, entry_price, risk_result.stop_price,
-        )
+        result["trade_execution"] = {
+            "success": exec_result.success,
+            "order_id": exec_result.order_id,
+            "filled_price": exec_result.filled_price,
+            "shares": exec_result.shares,
+            "error": exec_result.error,
+        }
+        if exec_result.success:
+            log.info(
+                "AUTO-TRADE executed: %s %s order_id=%s",
+                trader_output.decision, ticker, exec_result.order_id,
+            )
+        else:
+            log.warning(
+                "AUTO-TRADE failed: %s %s — %s",
+                trader_output.decision, ticker, exec_result.error,
+            )
 
     return result
 

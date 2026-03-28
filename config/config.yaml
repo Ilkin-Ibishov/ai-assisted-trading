@@ -99,7 +99,8 @@ scheduler:
 dashboard:
   host:       "127.0.0.1"
   port:       8000
-  auto_trade: false
+  # When true, approved trades go straight to the broker (no dashboard approve step).
+  auto_trade: true
 
 alerts:
   max_daily_api_cost_usd: 5.00

@@ -78,6 +78,8 @@ Env vars take precedence over config.yaml values.
 **Important:** `load_config()` uses `@lru_cache` — config is frozen after first call.
 Env var overrides are read directly via `os.environ.get()` in each module, NOT through the config loader.
 
+**Secrets (not path overrides):** `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` — broker (paper orders). `FINNHUB_API_KEY` — company news when `data.news_provider` is `finnhub`; it does **not** replace Alpaca for execution.
+
 ## Rules for Adding New Config Keys
 1. Add to `config/config.yaml` with a sensible default
 2. Never read config keys by hardcoded string in two different places —

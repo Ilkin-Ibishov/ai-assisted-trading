@@ -16,6 +16,7 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from agents.base import AnalystOutput, ResearcherOutput, TraderDecision
+from execution.base_broker import OrderResult
 from risk.risk_manager import PortfolioState
 from pipeline.orchestrator import (
     process_single_ticker,
@@ -116,7 +117,7 @@ _DB_PATCHES = [
     "pipeline.orchestrator.insert_agent_signal",
     "pipeline.orchestrator.insert_researcher_output",
     "pipeline.orchestrator.insert_trader_decision",
-    "pipeline.orchestrator.open_trade",
+    "pipeline.orchestrator.execute_auto_trade",
     "pipeline.orchestrator.insert_portfolio_snapshot",
     "pipeline.orchestrator.get_open_positions",
     "pipeline.orchestrator.load_ohlcv",
@@ -128,7 +129,14 @@ def _patch_externals():
     patchers = {}
     mocks = {}
     for target in _DB_PATCHES:
-        p = patch(target, return_value=1)
+        if target.endswith("execute_auto_trade"):
+            ret = OrderResult(
+                success=True, order_id="mock-order", filled_price=173.0,
+                shares=10, error=None,
+            )
+            p = patch(target, return_value=ret)
+        else:
+            p = patch(target, return_value=1)
         mocks[target.split(".")[-1]] = p.start()
         patchers[target] = p
     mocks["get_open_positions"].return_value = []

@@ -1,3 +1,12 @@
+## 2026-03-28 19:39:16
+
+- **`pipeline/orchestrator.py`** — When `dashboard.auto_trade` is true, call `execute_auto_trade()` (real Alpaca order + DB + Telegram) instead of only `open_trade()` with empty `alpaca_order_id`.
+- **`config/config.yaml`** — `dashboard.auto_trade: true` (system approves; no manual dashboard step for paper pipeline).
+- **`.env.example`** — Alpaca keys + note that Finnhub is news-only.
+- **`context/`** — `dashboard_execution.md`, `config_system.md`: Finnhub vs Alpaca roles.
+- **`tests/test_orchestrator.py`** — Mock `execute_auto_trade` with `OrderResult`.
+- Tests: `python -m pytest tests/ -v --tb=short` — 291 passed.
+
 ## 2026-03-28 18:47:47
 
 - **`tests/test_dashboard_index_js_syntax.py`** — Extracts non-`src` inline `<script>` bodies from `dashboard/static/index.html` and validates with `node --check`; fails in CI if `GITHUB_ACTIONS` and Node missing.
