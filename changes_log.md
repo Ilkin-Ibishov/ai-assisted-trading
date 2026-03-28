@@ -1,3 +1,27 @@
+## 2026-03-28 21:22:17
+
+- **`tests/test_execution.py`** — `autouse` fixture mocks `execution.executor.send_alert` (queued / executed / failed trade alerts were hitting real Telegram with `.env` keys).
+- **`dashboard/main.py`** — `POST /api/telegram/test` returns skipped response when `PYTEST_CURRENT_TEST` is set (no “working correctly” spam during pytest-driven requests).
+- **`context/tests/test-framework.md`** — Document executor Telegram mock convention.
+- Tests: `python -m pytest tests/ -v --tb=short` — 298 passed, 0 failed.
+
+## 2026-03-28 21:19:09
+
+- **`execution/alpaca_broker.py`** — After `submit_order`, if `filled_avg_price` is missing, poll `get_order_by_id` until `FILLED` / `DONE_FOR_DAY` with fill, terminal reject, or `execution.order_fill_poll_*` timeout; `OrderResult` carries real fill price/qty when successful.
+- **`config/config.yaml`** — `order_fill_poll_timeout_sec`, `order_fill_poll_interval_sec` under `execution`.
+- **`tests/test_execution.py`** — Alpaca poll tests; stub `OrderStatus`/`OrderSide`/`TimeInForce` enums; `_ensure_alpaca_mocks` before app imports; repair broken enum modules.
+- **`context/config_system.md`**, **`context/dashboard_execution.md`** — Document fill polling.
+- Tests: `python -m pytest tests/ -v --tb=short` — 298 passed, 0 failed.
+
+## 2026-03-28 21:09:56
+
+- **`execution/executor.py`** — Do not call `open_trade` when `place_market_order` returns no `filled_price`; return failed `OrderResult` + WARNING alert (`execute_approved_trade`, `execute_auto_trade`).
+- **`pipeline/orchestrator.py`** — `_apply_filled_auto_trade_to_portfolio`; `run_daily_pipeline` reloads `get_open_positions()` every ticker and syncs `portfolio.open_positions`; updates cash/invested after confirmed auto fills.
+- **`tests/test_execution.py`** — Pending accept / no fill price → no `open_trade`.
+- **`tests/test_orchestrator.py`** — `test_run_daily_pipeline_refreshes_open_positions_each_ticker`.
+- **`context/dashboard_execution.md`**, **`TECHNICAL_DEBT.md`** — [M-19] note on in-memory vs broker portfolio.
+- Tests: `python -m pytest tests/ -v --tb=short` — 294 passed, 0 failed.
+
 ## 2026-03-28 20:04:27
 
 - **`scripts/smoke_test_alpaca.py`** — Local Alpaca paper smoke: load `.env`, `get_broker()`, account/clock/quote/positions; optional market buy/sell. Waits for filled long before sell (avoids Alpaca wash-trade rejection when buy is still pending). Shorter wait when market closed.

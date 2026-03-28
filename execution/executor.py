@@ -147,6 +147,24 @@ def execute_approved_trade(pending_trade_id: int) -> OrderResult:
         trade["ticker"], trade["suggested_shares"], side,
     )
 
+    if result.success and result.filled_price is None:
+        log.warning(
+            "Order %s accepted but not filled yet — skipping open_trade (no fill price)",
+            result.order_id,
+        )
+        send_alert(
+            f"Trade not recorded (no fill)\n"
+            f"{trade['direction']} {trade['ticker']}: order {result.order_id}",
+            level="WARNING",
+        )
+        return OrderResult(
+            success=False,
+            order_id=result.order_id,
+            filled_price=None,
+            shares=result.shares,
+            error="Order submitted but not filled yet (no fill price)",
+        )
+
     if result.success:
         cfg = load_config()
         stop_loss_pct = cfg["risk"]["stop_loss_pct"]
@@ -239,6 +257,23 @@ def execute_auto_trade(
 
     side = "buy" if direction == "BUY" else "sell"
     result = broker.place_market_order(ticker, shares, side)
+
+    if result.success and result.filled_price is None:
+        log.warning(
+            "Auto-trade order %s accepted but not filled yet — skipping open_trade",
+            result.order_id,
+        )
+        send_alert(
+            f"Auto-trade not recorded (no fill)\n{direction} {ticker}: order {result.order_id}",
+            level="WARNING",
+        )
+        return OrderResult(
+            success=False,
+            order_id=result.order_id,
+            filled_price=None,
+            shares=result.shares,
+            error="Order submitted but not filled yet (no fill price)",
+        )
 
     if result.success:
         cfg = load_config()

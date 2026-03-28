@@ -48,6 +48,23 @@ _DEFAULT_PORTFOLIO = PortfolioState(
 )
 
 
+def _apply_filled_auto_trade_to_portfolio(
+    portfolio: PortfolioState,
+    *,
+    decision: str,
+    filled_price: float,
+    shares: int,
+) -> None:
+    """Update in-memory portfolio after a confirmed fill (same-day sequential risk)."""
+    cost = float(filled_price) * int(shares)
+    if decision == "BUY":
+        portfolio.cash -= cost
+        portfolio.invested += cost
+    elif decision == "SELL":
+        portfolio.cash += cost
+        portfolio.invested += cost
+
+
 # ---------------------------------------------------------------------------
 # Market regime
 # ---------------------------------------------------------------------------
@@ -334,9 +351,25 @@ def run_daily_pipeline(
                 "%s: decision=%s, approved=%s",
                 ticker, decision, approved,
             )
+            te = result.get("trade_execution") or {}
+            if (
+                te.get("success")
+                and te.get("filled_price") is not None
+                and decision in ("BUY", "SELL")
+                and te.get("shares") is not None
+            ):
+                _apply_filled_auto_trade_to_portfolio(
+                    portfolio,
+                    decision=decision,
+                    filled_price=float(te["filled_price"]),
+                    shares=int(te["shares"]),
+                )
         except Exception as exc:
             log.error("Pipeline failed for %s on %s: %s", ticker, trade_date, exc)
             results[ticker] = {"status": "error", "error": str(exc)}
+
+        open_pos = get_open_positions()
+        portfolio.open_positions = len(open_pos)
 
     insert_portfolio_snapshot(
         total_value=portfolio.total_value,

@@ -6,9 +6,11 @@ All broker interactions are mocked — no real Alpaca API calls.
 
 from __future__ import annotations
 
+import enum
 import os
 import sys
 import types
+import uuid
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +19,74 @@ import pytest
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
+
+
+# ---------------------------------------------------------------------------
+# Alpaca module stubs — alpaca-py may not be installed in test environments
+# ---------------------------------------------------------------------------
+
+def _ensure_alpaca_mocks() -> None:
+    """Install minimal alpaca stub, or no-op if real alpaca.trading.enums is already loaded."""
+    te_mod = sys.modules.get("alpaca.trading.enums")
+    if te_mod is not None:
+        cand = getattr(te_mod, "OrderStatus", None)
+        try:
+            if isinstance(cand, type) and issubclass(cand, enum.Enum):
+                return
+        except TypeError:
+            pass
+    alpaca = types.ModuleType("alpaca")
+    alpaca_data = types.ModuleType("alpaca.data")
+    alpaca_data_hist = types.ModuleType("alpaca.data.historical")
+    alpaca_data_requests = types.ModuleType("alpaca.data.requests")
+    alpaca_trading = types.ModuleType("alpaca.trading")
+    alpaca_trading_client = types.ModuleType("alpaca.trading.client")
+    alpaca_trading_enums = types.ModuleType("alpaca.trading.enums")
+    alpaca_trading_requests = types.ModuleType("alpaca.trading.requests")
+
+    class OrderSide(enum.Enum):
+        BUY = "buy"
+        SELL = "sell"
+
+    class TimeInForce(enum.Enum):
+        DAY = "day"
+
+    class OrderStatus(enum.Enum):
+        ACCEPTED = "accepted"
+        FILLED = "filled"
+        REJECTED = "rejected"
+        CANCELED = "canceled"
+        EXPIRED = "expired"
+        STOPPED = "stopped"
+        SUSPENDED = "suspended"
+        DONE_FOR_DAY = "done_for_day"
+        NEW = "new"
+        PARTIALLY_FILLED = "partially_filled"
+
+    alpaca_data_hist.StockHistoricalDataClient = MagicMock
+    alpaca_data_requests.StockLatestBarRequest = MagicMock
+    alpaca_trading_client.TradingClient = MagicMock
+    alpaca_trading_enums.OrderSide = OrderSide
+    alpaca_trading_enums.TimeInForce = TimeInForce
+    alpaca_trading_enums.OrderStatus = OrderStatus
+    alpaca_trading_requests.MarketOrderRequest = MagicMock
+
+    for name, mod in [
+        ("alpaca", alpaca),
+        ("alpaca.data", alpaca_data),
+        ("alpaca.data.historical", alpaca_data_hist),
+        ("alpaca.data.requests", alpaca_data_requests),
+        ("alpaca.trading", alpaca_trading),
+        ("alpaca.trading.client", alpaca_trading_client),
+        ("alpaca.trading.enums", alpaca_trading_enums),
+        ("alpaca.trading.requests", alpaca_trading_requests),
+    ]:
+        sys.modules[name] = mod
+
+
+_ensure_alpaca_mocks()
+
+from alpaca.trading.enums import OrderStatus  # noqa: E402
 
 from db.db import (
     approve_pending_trade,
@@ -30,46 +100,14 @@ from execution.ibkr_broker import IBKRBroker
 
 
 # ---------------------------------------------------------------------------
-# Alpaca module stubs — alpaca-py may not be installed in test environments
+# Executor calls send_alert on trade paths; do not hit real Telegram when .env has creds
 # ---------------------------------------------------------------------------
 
-def _ensure_alpaca_mocks() -> None:
-    """Insert mock alpaca modules into sys.modules if not already present."""
-    if "alpaca" in sys.modules:
-        return
-    alpaca = types.ModuleType("alpaca")
-    alpaca_data = types.ModuleType("alpaca.data")
-    alpaca_data_hist = types.ModuleType("alpaca.data.historical")
-    alpaca_data_requests = types.ModuleType("alpaca.data.requests")
-    alpaca_trading = types.ModuleType("alpaca.trading")
-    alpaca_trading_client = types.ModuleType("alpaca.trading.client")
-    alpaca_trading_enums = types.ModuleType("alpaca.trading.enums")
-    alpaca_trading_requests = types.ModuleType("alpaca.trading.requests")
 
-    alpaca_data_hist.StockHistoricalDataClient = MagicMock
-    alpaca_data_requests.StockLatestBarRequest = MagicMock
-    alpaca_trading_client.TradingClient = MagicMock
-    alpaca_trading_enums.OrderSide = MagicMock()
-    alpaca_trading_enums.OrderSide.BUY = "buy"
-    alpaca_trading_enums.OrderSide.SELL = "sell"
-    alpaca_trading_enums.TimeInForce = MagicMock()
-    alpaca_trading_enums.TimeInForce.DAY = "day"
-    alpaca_trading_requests.MarketOrderRequest = MagicMock
-
-    for name, mod in [
-        ("alpaca", alpaca),
-        ("alpaca.data", alpaca_data),
-        ("alpaca.data.historical", alpaca_data_hist),
-        ("alpaca.data.requests", alpaca_data_requests),
-        ("alpaca.trading", alpaca_trading),
-        ("alpaca.trading.client", alpaca_trading_client),
-        ("alpaca.trading.enums", alpaca_trading_enums),
-        ("alpaca.trading.requests", alpaca_trading_requests),
-    ]:
-        sys.modules.setdefault(name, mod)
-
-
-_ensure_alpaca_mocks()
+@pytest.fixture(autouse=True)
+def _suppress_executor_telegram() -> None:
+    with patch("execution.executor.send_alert", return_value=True):
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +200,120 @@ def test_ibkr_broker_raises_not_implemented():
     broker = IBKRBroker()
     with pytest.raises(NotImplementedError):
         broker.place_market_order("AAPL", 10, "buy")
+
+
+def _stub_order(oid, status, *, filled_avg_price=None, filled_qty=None):
+    o = MagicMock()
+    o.id = oid
+    o.status = status
+    o.filled_avg_price = filled_avg_price
+    o.filled_qty = filled_qty
+    return o
+
+
+def test_alpaca_place_market_order_immediate_fill(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+    if "execution.alpaca_broker" in sys.modules:
+        del sys.modules["execution.alpaca_broker"]
+    from execution.alpaca_broker import AlpacaBroker
+
+    oid = uuid.uuid4()
+    trading = MagicMock()
+    trading.submit_order.return_value = _stub_order(
+        oid, OrderStatus.FILLED, filled_avg_price=180.0, filled_qty="5",
+    )
+
+    broker = object.__new__(AlpacaBroker)
+    broker._trading = trading
+    broker._data = MagicMock()
+    broker._fill_poll_timeout_sec = 5.0
+    broker._fill_poll_interval_sec = 0.01
+
+    r = AlpacaBroker.place_market_order(broker, "AAPL", 10, "buy")
+    assert r.success is True
+    assert r.filled_price == 180.0
+    assert r.shares == 5
+    trading.get_order_by_id.assert_not_called()
+
+
+def test_alpaca_place_market_order_polls_until_filled(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+    if "execution.alpaca_broker" in sys.modules:
+        del sys.modules["execution.alpaca_broker"]
+    from execution.alpaca_broker import AlpacaBroker
+
+    oid = uuid.uuid4()
+    pending = _stub_order(oid, OrderStatus.ACCEPTED, filled_avg_price=None, filled_qty=None)
+    filled = _stub_order(oid, OrderStatus.FILLED, filled_avg_price=170.25, filled_qty="10")
+
+    trading = MagicMock()
+    trading.submit_order.return_value = pending
+    trading.get_order_by_id.return_value = filled
+
+    broker = object.__new__(AlpacaBroker)
+    broker._trading = trading
+    broker._data = MagicMock()
+    broker._fill_poll_timeout_sec = 5.0
+    broker._fill_poll_interval_sec = 0.01
+
+    r = AlpacaBroker.place_market_order(broker, "AAPL", 10, "buy")
+    assert r.success is True
+    assert r.filled_price == 170.25
+    assert r.shares == 10
+    trading.get_order_by_id.assert_called()
+
+
+def test_alpaca_place_market_order_poll_timeout(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+    if "execution.alpaca_broker" in sys.modules:
+        del sys.modules["execution.alpaca_broker"]
+    from execution.alpaca_broker import AlpacaBroker
+
+    oid = uuid.uuid4()
+    stuck = _stub_order(oid, OrderStatus.ACCEPTED, filled_avg_price=None, filled_qty=None)
+
+    trading = MagicMock()
+    trading.submit_order.return_value = stuck
+    trading.get_order_by_id.return_value = stuck
+
+    broker = object.__new__(AlpacaBroker)
+    broker._trading = trading
+    broker._data = MagicMock()
+    broker._fill_poll_timeout_sec = 0.15
+    broker._fill_poll_interval_sec = 0.05
+
+    r = AlpacaBroker.place_market_order(broker, "AAPL", 10, "buy")
+    assert r.success is False
+    assert "Timeout waiting for fill" in (r.error or "")
+
+
+def test_alpaca_place_market_order_terminal_reject(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+    if "execution.alpaca_broker" in sys.modules:
+        del sys.modules["execution.alpaca_broker"]
+    from execution.alpaca_broker import AlpacaBroker
+
+    oid = uuid.uuid4()
+    pending = _stub_order(oid, OrderStatus.ACCEPTED, filled_avg_price=None, filled_qty=None)
+    rejected = _stub_order(oid, OrderStatus.REJECTED, filled_avg_price=None, filled_qty=None)
+
+    trading = MagicMock()
+    trading.submit_order.return_value = pending
+    trading.get_order_by_id.return_value = rejected
+
+    broker = object.__new__(AlpacaBroker)
+    broker._trading = trading
+    broker._data = MagicMock()
+    broker._fill_poll_timeout_sec = 5.0
+    broker._fill_poll_interval_sec = 0.01
+
+    r = AlpacaBroker.place_market_order(broker, "AAPL", 10, "buy")
+    assert r.success is False
+    assert "rejected" in (r.error or "").lower()
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +429,56 @@ def test_execute_approved_trade_success_calls_place_order(tmp_db):
                         "AAPL", 10, "buy",
                     )
                     mock_open.assert_called_once()
+
+
+def test_execute_approved_trade_no_open_trade_without_fill_price(tmp_db):
+    """Broker accepts order but provides no fill — do not persist open_trade."""
+    trade_id = _insert_approved_pending(tmp_db)
+    pending = OrderResult(
+        success=True, order_id="pending-1",
+        filled_price=None, shares=10, error=None,
+    )
+    mock_broker = _make_mock_broker(order_result=pending)
+
+    with patch("execution.executor._is_kill_switch_active", return_value=False):
+        with patch("execution.executor.get_pending_trade_by_id") as mock_get:
+            mock_get.return_value = {
+                "id": trade_id, "status": "approved", "ticker": "AAPL",
+                "direction": "BUY", "suggested_shares": 10,
+                "suggested_price": 175.0, "hold_days": 5,
+                "trader_decision_id": 1,
+                "expires_at": _FUTURE,
+            }
+            with patch("execution.executor.get_broker", return_value=mock_broker):
+                with patch("execution.executor.open_trade") as mock_open:
+                    from execution.executor import execute_approved_trade
+                    result = execute_approved_trade(trade_id)
+                    assert result.success is False
+                    assert result.order_id == "pending-1"
+                    assert "fill price" in (result.error or "").lower()
+                    mock_open.assert_not_called()
+
+
+def test_execute_auto_trade_no_open_trade_without_fill_price(tmp_db):
+    mock_broker = _make_mock_broker(
+        order_result=OrderResult(
+            success=True, order_id="pending-2",
+            filled_price=None, shares=10, error=None,
+        ),
+    )
+    with patch("execution.executor._is_kill_switch_active", return_value=False):
+        with patch("execution.executor.get_broker", return_value=mock_broker):
+            with patch("execution.executor.open_trade") as mock_open:
+                from execution.executor import execute_auto_trade
+                result = execute_auto_trade(
+                    ticker="AAPL", direction="BUY", shares=10, price=175.0,
+                    conviction=8, confidence=0.85, primary_reason="test",
+                    hold_days=5, trader_decision_id=1,
+                )
+                assert result.success is False
+                assert result.order_id == "pending-2"
+                assert "fill price" in (result.error or "").lower()
+                mock_open.assert_not_called()
 
 
 def test_submit_for_approval_sets_correct_expiry(tmp_db):

@@ -136,6 +136,14 @@ approve  →  execute_approved_trade()  →  5 safety checks  →  broker.place_
 4. Market is open (broker.is_market_open())
 5. No duplicate position in same direction (broker.get_open_positions())
 
+### Fill confirmation (`execute_approved_trade` / `execute_auto_trade`)
+- **Alpaca:** `AlpacaBroker.place_market_order` calls `submit_order`, then if `filled_avg_price` is missing it **polls** `get_order_by_id` until `FILLED` / `DONE_FOR_DAY` with fill data, a terminal reject (`canceled`, `expired`, `rejected`, …), or `execution.order_fill_poll_timeout_sec` in config. Then returns `OrderResult` with real fill price when successful.
+- **Executor:** Still **does not** call `open_trade()` unless `OrderResult.filled_price` is set (covers non-Alpaca brokers and edge failures). On missing fill after broker return: `success=False`, WARNING alert.
+
+### Daily pipeline (`run_daily_pipeline`)
+- After **each** universe ticker: `get_open_positions()` is re-read and `portfolio.open_positions` synced so the next ticker’s risk step sees new DB positions.
+- After a confirmed auto-trade fill (`trade_execution.success` and `filled_price` set): in-memory `portfolio.cash` / `portfolio.invested` are updated for sequential **max exposure** checks same day. Still an approximation vs true broker equity — see `TECHNICAL_DEBT.md` [M-19].
+
 ### Key executor functions
 ```python
 submit_for_approval(decision, risk_result, ticker) -> int   # returns pending_trade_id

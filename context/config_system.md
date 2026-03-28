@@ -15,6 +15,10 @@ Canonical source: `config/config.yaml` (read it directly — it is well-commente
 `conviction_sizing`, `data`, `pipeline`, `backtest`, `performance_targets`,
 `scheduler`, `dashboard`, `alerts`, `telegram`, `execution`, `logging`.
 
+### execution (Alpaca fill polling)
+- `order_fill_poll_timeout_sec` — max seconds after `submit_order` to poll `get_order_by_id` for `FILLED` (default 30).
+- `order_fill_poll_interval_sec` — sleep between polls (default 0.25).
+
 ---
 
 ## Config Loader Pattern (config/loader.py)

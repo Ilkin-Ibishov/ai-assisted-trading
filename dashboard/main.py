@@ -581,6 +581,14 @@ def api_costs() -> dict:
 def api_telegram_test() -> dict:
     """Send a test Telegram alert to verify bot configuration."""
     from utils.telegram_bot import send_alert
+
+    # Avoid pestering a real chat if this route is hit while pytest is running
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return {
+            "success": True,
+            "message": "Skipped real Telegram send (pytest active)",
+        }
+
     ok = send_alert("Telegram alerts are working correctly", level="INFO")
     msg = (
         "Alert sent successfully"

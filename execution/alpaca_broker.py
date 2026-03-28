@@ -9,16 +9,25 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockLatestBarRequest
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.enums import OrderSide, OrderStatus, TimeInForce
 from alpaca.trading.requests import MarketOrderRequest
 
 from execution.base_broker import BaseBroker, OrderResult
 
 log = logging.getLogger(__name__)
+
+_TERMINAL_REJECT = frozenset({
+    OrderStatus.CANCELED,
+    OrderStatus.EXPIRED,
+    OrderStatus.REJECTED,
+    OrderStatus.STOPPED,
+    OrderStatus.SUSPENDED,
+})
 
 
 class AlpacaBroker(BaseBroker):
@@ -44,11 +53,87 @@ class AlpacaBroker(BaseBroker):
 
         self._trading = TradingClient(api_key, secret_key, paper=paper)
         self._data = StockHistoricalDataClient(api_key, secret_key)
+        exec_cfg = (cfg or {}).get("execution") or {}
+        self._fill_poll_timeout_sec = float(exec_cfg.get("order_fill_poll_timeout_sec", 30))
+        self._fill_poll_interval_sec = float(exec_cfg.get("order_fill_poll_interval_sec", 0.25))
         log.info("AlpacaBroker initialised (paper=%s)", paper)
 
     # ------------------------------------------------------------------
     # BaseBroker interface
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _filled_shares(order, requested_shares: int) -> int:
+        if order.filled_qty is not None:
+            return max(1, int(float(order.filled_qty)))
+        return requested_shares
+
+    def _successful_fill_result(self, order, requested_shares: int) -> OrderResult:
+        price = order.filled_avg_price
+        if price is None:
+            log.error("_successful_fill_result called with null filled_avg_price order=%s", order.id)
+            return OrderResult(
+                success=False, order_id=str(order.id),
+                filled_price=None, shares=None,
+                error="Missing filled_avg_price",
+            )
+        return OrderResult(
+            success=True,
+            order_id=str(order.id),
+            filled_price=float(price),
+            shares=self._filled_shares(order, requested_shares),
+            error=None,
+        )
+
+    def _wait_for_fill_after_submit(self, order, requested_shares: int) -> OrderResult:
+        """Poll get_order_by_id until FILLED, terminal failure, or timeout."""
+        oid = order.id
+        deadline = time.monotonic() + self._fill_poll_timeout_sec
+        current = order
+
+        while True:
+            status = current.status
+
+            if status == OrderStatus.FILLED and current.filled_avg_price is not None:
+                return self._successful_fill_result(current, requested_shares)
+
+            # Partially filled DAY / session-end: Alpaca may stop with fill data
+            if status == OrderStatus.DONE_FOR_DAY and current.filled_avg_price is not None:
+                return self._successful_fill_result(current, requested_shares)
+
+            if status in _TERMINAL_REJECT:
+                return OrderResult(
+                    success=False,
+                    order_id=str(current.id),
+                    filled_price=None,
+                    shares=None,
+                    error=f"Order ended: {status.value}",
+                )
+
+            if time.monotonic() >= deadline:
+                return OrderResult(
+                    success=False,
+                    order_id=str(current.id),
+                    filled_price=None,
+                    shares=None,
+                    error=(
+                        f"Timeout waiting for fill after {self._fill_poll_timeout_sec:.0f}s "
+                        f"(status={status.value})"
+                    ),
+                )
+
+            time.sleep(self._fill_poll_interval_sec)
+            try:
+                current = self._trading.get_order_by_id(oid)
+            except Exception as exc:
+                log.error("get_order_by_id failed for %s: %s", oid, exc)
+                return OrderResult(
+                    success=False,
+                    order_id=str(oid),
+                    filled_price=None,
+                    shares=None,
+                    error=str(exc),
+                )
 
     def place_market_order(self, ticker: str, shares: int, side: str) -> OrderResult:
         if side not in ("buy", "sell"):
@@ -65,14 +150,11 @@ class AlpacaBroker(BaseBroker):
                 time_in_force=TimeInForce.DAY,
             )
             order = self._trading.submit_order(req)
-            filled_price = float(order.filled_avg_price) if order.filled_avg_price else None
-            return OrderResult(
-                success=True,
-                order_id=str(order.id),
-                filled_price=filled_price,
-                shares=shares,
-                error=None,
-            )
+
+            if order.filled_avg_price is not None:
+                return self._successful_fill_result(order, shares)
+
+            return self._wait_for_fill_after_submit(order, shares)
         except Exception as exc:
             log.error("place_market_order failed for %s: %s", ticker, exc)
             return OrderResult(

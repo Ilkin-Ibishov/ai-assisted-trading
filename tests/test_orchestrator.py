@@ -414,3 +414,62 @@ def test_neutral_gate_disabled_by_config():
         assert len(agents["trader"].calls) == 1
     finally:
         _stop_patches(patchers)
+
+
+def test_run_daily_pipeline_refreshes_open_positions_each_ticker():
+    """Each ticker after the first sees positions reloaded from get_open_positions."""
+    captured: list[list] = []
+
+    def fake_process(ticker, trade_date, snapshot, regime, portfolio, open_pos, *, agents, long_only=None):
+        captured.append(list(open_pos))
+        return {
+            "status": "complete",
+            "decision": {"decision": "BUY"},
+            "risk": {"approved": True, "approved_shares": 10},
+            "trade_execution": {
+                "success": True,
+                "filled_price": 100.0,
+                "shares": 10,
+                "order_id": "ord-1",
+                "error": None,
+            },
+        }
+
+    aapl_row = {
+        "ticker": "AAPL", "entry_price": 100.0, "shares": 10,
+        "stop_price": 95.0, "trade_id": 1,
+    }
+    gop_sequence = [[], [aapl_row], [aapl_row]]
+
+    with patch("pipeline.orchestrator.process_single_ticker", side_effect=fake_process), \
+         patch("pipeline.orchestrator._create_agents", return_value={}), \
+         patch("pipeline.orchestrator.compute_market_regime", return_value="NEUTRAL"), \
+         patch("pipeline.orchestrator.get_daily_snapshot", return_value=_make_snapshot()), \
+         patch("pipeline.orchestrator.get_open_positions", side_effect=gop_sequence) as mock_gop, \
+         patch("pipeline.orchestrator.insert_portfolio_snapshot"), \
+         patch("pipeline.orchestrator.load_config") as mock_cfg:
+
+        mock_cfg.return_value = {
+            "universe": {"tickers": ["AAPL", "MSFT"]},
+            "models": {"trader": "test"},
+            "prompts": {
+                "news_analyst": "v1", "technical_analyst": "v1",
+                "fundamentals_analyst": "v1", "bull_researcher": "v1",
+                "bear_researcher": "v1", "trader": "v1",
+            },
+            "dashboard": {"auto_trade": True},
+        }
+
+        portfolio = PortfolioState(
+            total_value=100_000.0, cash=100_000.0, invested=0.0,
+            peak_value=100_000.0, open_positions=0, kill_switch_active=False,
+        )
+        run_daily_pipeline("2024-03-15", portfolio=portfolio)
+
+    assert len(captured) == 2
+    assert captured[0] == []
+    assert len(captured[1]) == 1
+    assert captured[1][0]["ticker"] == "AAPL"
+    assert mock_gop.call_count == 3
+    assert portfolio.invested == 2_000.0
+    assert portfolio.cash == 98_000.0

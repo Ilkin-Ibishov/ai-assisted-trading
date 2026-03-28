@@ -306,6 +306,15 @@ SECTION 3 — MEDIUM  (reduces system quality)
 
 ---
 
+### [M-19] In-memory portfolio in `run_daily_pipeline` is not broker-ground-truth
+**Status:** Open
+**Discovered:** 2026-03-28 — audit: sequential `PortfolioState` updates after fills approximate cash/invested for exposure math; `_DEFAULT_PORTFOLIO` when `portfolio=None` ignores live Alpaca equity.
+**Impact:** Same-day risk sizing can still drift from real balances; multi-leg or external manual trades desync until restart or explicit reconcile.
+**Fix:** Optionally rebuild `PortfolioState` from broker `get_account_value()` + open positions at start of each morning run (or each ticker); document delta vs DB.
+**Trigger:** Before live trading at size; if paper PnL diverges from dashboard risk expectations
+
+---
+
 ═══════════════════════════════════════════════════════════════════════════════
 SECTION 4 — LOW  (polish and future improvements)
 ═══════════════════════════════════════════════════════════════════════════════

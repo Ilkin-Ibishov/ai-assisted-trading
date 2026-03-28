@@ -123,6 +123,9 @@ execution:
   order_type: market          # market only for now
   approval_window_minutes: 30 # pending trades expire after this
   paper: true                 # alpaca paper mode — flip to false only after passing paper checklist
+  # After submit_order, if fill price is missing, poll get_order_by_id until FILLED or terminal state
+  order_fill_poll_timeout_sec: 30
+  order_fill_poll_interval_sec: 0.25
 
 logging:
   db_path:      "db/trading.db"
