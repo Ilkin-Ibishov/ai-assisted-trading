@@ -157,3 +157,32 @@ Load ONLY the modules listed in CURRENT_TASK.md — never load all at once.
 - **PROJECT_SPEC.md** — architectural reference: what the system SHOULD be
 - **CURRENT_TASK.md** — session manifest: what to build RIGHT NOW
 - **changes_log.md** — timestamped implementation log
+
+---
+
+## Railway Deployment Rules (mandatory — violations cause deploy failures)
+
+### Healthcheck
+- `railway.toml` `healthcheckTimeout` must be **>= 120s** — the app imports numpy, pandas,
+  TA-Lib at startup; 10s is not enough and causes intermittent healthcheck failures
+- Dockerfile `HEALTHCHECK` must include `--start-period=60s`
+- **Never change these values lower without testing on Railway first**
+
+### start.sh — never block before uvicorn
+- `start.sh` must reach `exec uvicorn` as fast as possible
+- **NEVER** add data fetches, API calls, or any I/O that could take > 5s before `exec uvicorn`
+- Long-running bootstrap work goes in `on_startup()` background threads, not `start.sh`
+- Rationale: Railway starts the healthcheck timer when the container starts; if uvicorn
+  isn't serving `/health` before the timeout, the deploy fails
+
+### Volume
+- A Railway Volume mounted at `/data` persists DB, logs, and cache across deploys
+- **Without it, every redeploy wipes all data** (DB, backtest results, OHLCV cache)
+- `start.sh` exports `DB_PATH`, `LOG_DIR`, `DATA_DIR` pointing into `/data`
+
+### Log levels (Railway maps stderr → "error" severity)
+- `log.debug()` — verbose trace (raw LLM responses, parsed dicts)
+- `log.info()` — expected state (cache miss, startup progress)
+- `log.warning()` — genuinely unexpected conditions only
+- `log.error()` — actual errors only
+- **Never use `log.warning()` for expected/normal conditions** — it shows as "error" in Railway

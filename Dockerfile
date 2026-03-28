@@ -31,7 +31,7 @@ RUN chown -R trader:trader /app /data
 
 USER trader
 
-HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD curl -f http://localhost:${PORT:-8000}/health || exit 1
 
 EXPOSE ${PORT:-8000}

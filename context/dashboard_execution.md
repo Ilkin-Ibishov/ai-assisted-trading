@@ -185,3 +185,34 @@ The scheduler sends alerts for key events via Telegram when `telegram.enabled: t
 
 Configure via `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`.
 Dashboard has `POST /api/telegram/test` endpoint and "Test Telegram" button.
+
+---
+
+## Railway Deployment
+
+### Container architecture
+Single container, single process. FastAPI serves HTTP, scheduler runs in daemon thread,
+backtester runs as BackgroundTask. SQLite WAL mode on Railway Volume at `/data`.
+
+### Volume
+- Mount path: `/data` — persists DB, logs, OHLCV cache, news, fundamentals across deploys
+- **Without a volume, every redeploy wipes all data (DB, backtest results, cache)**
+- Volume must be created via Railway dashboard or CLI (`railway volume add -m /data`)
+
+### Healthcheck rules (lessons learned — do not violate)
+1. **`healthcheckTimeout` must be >= 120s** in `railway.toml`. The app imports heavy
+   libraries (numpy, pandas, TA-Lib) at startup — 10s is not enough and causes flaky failures.
+2. **Never block `start.sh` before `exec uvicorn`**. Any long-running work (data fetches,
+   API calls, large file I/O) must happen AFTER uvicorn is serving, either in `on_startup`
+   background threads or scheduler jobs.
+3. **Dockerfile HEALTHCHECK needs `--start-period=60s`** to give the container time to boot.
+4. The Dockerfile `HEALTHCHECK` and `railway.toml` `healthcheckTimeout` serve different
+   purposes — Railway uses its own, Docker's is for local testing.
+
+### Log level mapping
+Railway classifies **stderr as "error"** severity. Python's `logging` module writes
+WARNING and above to stderr by default. Rules:
+- Use `log.debug()` for verbose trace output (raw LLM responses, parsed dicts)
+- Use `log.info()` for expected-state messages (cache miss, no data yet)
+- Use `log.warning()` only for genuinely unexpected conditions
+- Use `log.error()` only for actual errors
