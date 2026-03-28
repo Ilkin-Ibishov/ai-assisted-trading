@@ -1,3 +1,8 @@
+## 2026-03-28 18:44:02
+
+- **`dashboard/static/index.html`** — Removed stray `}` after `renderBacktestError` (line ~1124) that caused `Uncaught SyntaxError: Unexpected token '}'` and left the UI stuck on "Loading…".
+- Tests: `python -m pytest tests/test_dashboard.py -q --tb=line` — 28 passed.
+
 ## 2026-03-28 18:35:55
 
 - **`.gitignore`** — `reports/production_*.json`; pytest/ruff/mypy/hypothesis/coverage artifacts; OS/editor noise (`.DS_Store`, `Thumbs.db`, swap files).
