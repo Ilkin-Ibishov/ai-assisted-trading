@@ -9,11 +9,19 @@ If you find yourself writing an LLM call in risk_manager.py, stop immediately.
 
 ---
 
+## Market Regime (deterministic, computed from SPY/VIX — not LLM)
+- BULL: SPY > SMA200 AND VIX < 20
+- BEAR: SPY < SMA200 AND VIX > 20
+- NEUTRAL: everything else
+
+---
+
 ## Config-Driven Parameters (no hardcoded thresholds)
 All risk parameters are read from `config/config.yaml`:
 - **`risk` section**: `max_position_pct`, `max_portfolio_exposure`, `stop_loss_pct`,
   `kill_switch_drawdown`, `earnings_proximity_days`, `earnings_size_reduction`,
-  `min_conviction_to_trade`.
+  `min_conviction_to_trade`, `min_conviction_delta`, `long_only`,
+  `atr_stop_multiplier`, `atr_stop_min_pct`, `atr_stop_max_pct`, `atr_stop_enabled`.
 - **`conviction_sizing` section**: `high_threshold`, `high_pct`,
   `medium_threshold`, `medium_pct`, `low_pct`.
 
@@ -68,17 +76,38 @@ def evaluate_trade(
     conviction: int,
     *,
     earnings_near: bool = False,
+    long_only: bool | None = None,
+    trade_date: str | None = None,
 ) -> RiskDecision:
     # 1. Kill switch active? → reject
     # 2. Decision is HOLD? → reject (no trade needed)
-    # 3. Conviction < risk['min_conviction_to_trade']? → reject
-    # 4. Already holding this ticker? → reject
-    # 5. Compute shares via calculate_shares()
-    # 6. Would projected exposure exceed risk['max_portfolio_exposure']? → reject
-    # 7. Otherwise approve with:
+    # 3. Long-only mode blocks SELL? → reject
+    # 4. Conviction < risk['min_conviction_to_trade']? → reject
+    # 5. Already holding this ticker? → reject
+    # 6. Compute shares via calculate_shares()
+    # 7. Would projected exposure exceed risk['max_portfolio_exposure']? → reject
+    # 8. Compute ATR stop if trade_date provided and atr_stop_enabled
+    # 9. Otherwise approve with:
     #    - approved_shares
-    #    - stop_price = entry_price * (1 ± stop_loss_pct)
+    #    - stop_price (ATR-based or fixed stop_loss_pct fallback)
     #    - notes summarising conviction, earnings_near flag, and size
+```
+
+## ATR-Based Stop-Loss (`calculate_stop_price`)
+```python
+def calculate_stop_price(
+    entry_price: float,
+    ticker: str,
+    trade_date: str,
+    direction: str,
+    *,
+    ohlcv_df: pd.DataFrame | None = None,
+) -> float | None:
+    # Uses TA-Lib ATR14 × risk.atr_stop_multiplier (default 2.5)
+    # Clamped to [atr_stop_min_pct, atr_stop_max_pct] of entry (3%-10%)
+    # BUY: stop below entry; SELL: stop above entry
+    # Returns None when ATR unavailable → caller falls back to fixed stop_loss_pct
+    # Controlled by risk.atr_stop_enabled config flag
 ```
 
 ## Stop-Loss Monitoring (`check_stop_losses`)

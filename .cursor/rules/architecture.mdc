@@ -14,11 +14,8 @@ alwaysApply: true
 - All OHLCV and news data passed to agents must be strictly before trade_date (no lookahead)
 - Hardcode nothing that belongs in config/config.yaml
 
-## Inter-Agent Data Contracts (the ONLY allowed interfaces)
-- AnalystOutput: signal (-1|0|1), confidence (0.0-1.0), summary, key_fact, reasoning, agent, ticker, trade_date
-- ResearcherOutput: side (bull|bear), reasoning, thesis, conviction (1-10), key_catalyst, rebuttal, suggested_hold_days, ticker, trade_date
-- TraderDecision: decision (BUY|SELL|HOLD), confidence (0.0-1.0), primary_reason, hold_days (3-10), reasoning, ticker, trade_date
-- Never invent field names beyond these — use only what is defined above
+## Inter-Agent Data Contracts
+Canonical source: `context/agents.md`. Never invent field names beyond those definitions.
 
 ## Hallucination Prevention
 - If a function/class/variable is referenced but unseen this session → STOP and ask

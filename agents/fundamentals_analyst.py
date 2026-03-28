@@ -8,7 +8,10 @@ raw Ticker.info dict to the prompt.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +20,7 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+import pandas as pd
 import yfinance as yf
 
 from agents.base import AnalystAgent, AnalystOutput
@@ -45,6 +49,7 @@ class FundamentalsAnalyst(AnalystAgent):
         trade_date: str,
         *,
         fundamentals: dict | None = None,
+        ohlcv_df: pd.DataFrame | None = None,
         market_regime: str = "NEUTRAL",
         **kwargs: object,
     ) -> AnalystOutput:
@@ -78,7 +83,10 @@ class FundamentalsAnalyst(AnalystAgent):
         earnings_near = self._check_earnings_proximity(ticker, trade_date, proximity_days)
         fundamentals["earnings_within_proximity"] = earnings_near
 
-        user_prompt = self._build_user_prompt(ticker, trade_date, fundamentals, market_regime)
+        price_context = self._compute_price_context(ticker, trade_date, ohlcv_df)
+        user_prompt = self._build_user_prompt(
+            ticker, trade_date, fundamentals, market_regime, price_context,
+        )
 
         response = self._call_llm(
             system_prompt,
@@ -112,9 +120,21 @@ class FundamentalsAnalyst(AnalystAgent):
     def _fetch_fundamentals(ticker: str) -> dict:
         """Fetch key fundamental ratios from yfinance Ticker.info.
 
+        Uses a per-ticker JSON file cache at data/fundamentals/{ticker}.json.
         Returns a dict of scalar values ready for prompt formatting.
         Missing fields are set to None.
         """
+        cache_dir = Path(os.environ.get("DATA_DIR", "data")) / "fundamentals"
+        cache_path = cache_dir / f"{ticker}.json"
+
+        if cache_path.exists():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                log.info("Loaded cached fundamentals for %s", ticker)
+                return cached
+            except (json.JSONDecodeError, OSError) as exc:
+                log.warning("Corrupt fundamentals cache for %s: %s", ticker, exc)
+
         try:
             info = yf.Ticker(ticker).info
         except Exception as exc:
@@ -125,6 +145,13 @@ class FundamentalsAnalyst(AnalystAgent):
         for yf_key, local_key in _RATIO_FIELDS:
             result[local_key] = info.get(yf_key)
         result["sector"] = info.get("sector", "Unknown")
+
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        except OSError as exc:
+            log.error("Failed to cache fundamentals for %s: %s", ticker, exc)
+
         return result
 
     @staticmethod
@@ -144,6 +171,74 @@ class FundamentalsAnalyst(AnalystAgent):
         except Exception as exc:
             log.debug("Could not fetch earnings dates for %s: %s", ticker, exc)
         return False
+
+    # -------------------------------------------------------------------
+    # Price context (day-varying OHLCV-based metrics)
+    # -------------------------------------------------------------------
+
+    @staticmethod
+    def _compute_price_context(
+        ticker: str,
+        trade_date: str,
+        ohlcv_df: pd.DataFrame | None,
+    ) -> dict:
+        """Compute day-varying price metrics for fundamentals context.
+
+        All data is strictly before trade_date (no lookahead).
+        Returns a dict with scalar values; None for unavailable metrics.
+        """
+        if ohlcv_df is None or ohlcv_df.empty:
+            return {}
+
+        from pipeline.pipeline import _filter_ohlcv_before
+        df = _filter_ohlcv_before(ohlcv_df, trade_date)
+        if len(df) < 5:
+            return {}
+
+        close = df["close"]
+        current = float(close.iloc[-1])
+
+        ctx: dict = {}
+
+        # 5-day and 20-day price change %
+        ctx["price_change_5d"] = round(
+            (current - float(close.iloc[-5])) / float(close.iloc[-5]) * 100, 2,
+        )
+        if len(df) >= 20:
+            ctx["price_change_20d"] = round(
+                (current - float(close.iloc[-20])) / float(close.iloc[-20]) * 100, 2,
+            )
+
+        # 52-week (252 trading days) high/low distance
+        lookback = min(len(df), 252)
+        recent = close.iloc[-lookback:]
+        high_52w = float(recent.max())
+        low_52w = float(recent.min())
+        if high_52w > 0:
+            ctx["dist_from_52w_high"] = round(
+                (current - high_52w) / high_52w * 100, 2,
+            )
+        if low_52w > 0:
+            ctx["dist_from_52w_low"] = round(
+                (current - low_52w) / low_52w * 100, 2,
+            )
+
+        # ATR14 as % of price
+        if len(df) >= 14:
+            high = df["high"].iloc[-14:]
+            low = df["low"].iloc[-14:]
+            prev_close = close.iloc[-15:-1] if len(df) >= 15 else close.iloc[-14:]
+            tr_vals = []
+            for i in range(len(high)):
+                h = float(high.iloc[i])
+                lo = float(low.iloc[i])
+                pc = float(prev_close.iloc[i]) if i < len(prev_close) else float(close.iloc[-14 + i])
+                tr_vals.append(max(h - lo, abs(h - pc), abs(lo - pc)))
+            atr14 = sum(tr_vals) / len(tr_vals)
+            if current > 0 and not math.isnan(atr14):
+                ctx["atr_pct"] = round(atr14 / current * 100, 2)
+
+        return ctx
 
     # -------------------------------------------------------------------
     # Prompt formatting
@@ -172,8 +267,9 @@ class FundamentalsAnalyst(AnalystAgent):
         trade_date: str,
         fundamentals: dict,
         market_regime: str,
+        price_context: dict | None = None,
     ) -> str:
-        """Format the user prompt with ticker context and fundamental ratios."""
+        """Format the user prompt with ticker context, fundamental ratios, and price context."""
         display_order = [
             "trailing_pe", "free_cashflow", "revenue_growth",
             "gross_margins", "debt_to_equity", "sector",
@@ -189,12 +285,30 @@ class FundamentalsAnalyst(AnalystAgent):
                     f"  {key}: {FundamentalsAnalyst._format_value(key, val)}"
                 )
 
-        return (
+        prompt = (
             f"Ticker: {ticker}\n"
             f"Trade Date: {trade_date}\n"
             f"Market Regime: {market_regime}\n\n"
             f"FUNDAMENTAL RATIOS:\n" + "\n".join(ratio_lines)
         )
+
+        if price_context:
+            ctx_lines: list[str] = []
+            label_map = {
+                "price_change_5d": "5-day price change",
+                "price_change_20d": "20-day price change",
+                "dist_from_52w_high": "Distance from 52-week high",
+                "dist_from_52w_low": "Distance from 52-week low",
+                "atr_pct": "Daily volatility (ATR14/price)",
+            }
+            for key, label in label_map.items():
+                val = price_context.get(key)
+                if val is not None:
+                    ctx_lines.append(f"  {label}: {val:+.2f}%")
+            if ctx_lines:
+                prompt += f"\n\nPRICE CONTEXT (as of {trade_date}):\n" + "\n".join(ctx_lines)
+
+        return prompt
 
 
 # ---------------------------------------------------------------------------

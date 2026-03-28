@@ -25,12 +25,24 @@ GEMINI_MODEL_MAP: dict[str, str] = {
     "gemini-2.5-pro": "gemini-2.5-pro",
 }
 
-# Free tier: 15 RPM → ~4 s between calls.  Set to 0 on paid tier.
+# Paid Tier 1: 1,000 RPM (Flash), 150 RPM (Pro) — no artificial sleep needed.
+# Free tier: 15 RPM → set GEMINI_RATE_LIMIT_SLEEP=4 to stay within limit.
 GEMINI_RATE_LIMIT_SLEEP_SEC: float = float(
-    os.getenv("GEMINI_RATE_LIMIT_SLEEP", "4.0")
+    os.getenv("GEMINI_RATE_LIMIT_SLEEP", "0")
 )
 
+# HTTP timeout in milliseconds. Prevents indefinite hangs on stalled TCP connections.
+# genai.Client default is None (unlimited). 120s is safe for all model sizes.
+GEMINI_HTTP_TIMEOUT_MS: int = int(os.getenv("GEMINI_HTTP_TIMEOUT_SEC", "120")) * 1000
+
 _RETRY_WAIT_SEC: float = 60.0
+
+# RPD budget tracker for Pro models (resets on process restart).
+# Paid Tier 1 limit: 1,000 RPD for Pro.  Warn at 90% (900 calls).
+_PRO_CALL_COUNT: int = 0
+_PRO_RPD_WARN_THRESHOLD: int = 900
+_PRO_RPD_LIMIT: int = 1000
+_PRO_MODEL_SUBSTRINGS: frozenset[str] = frozenset({"pro"})
 
 
 class GeminiLLM(BaseLLMProvider):
@@ -43,7 +55,10 @@ class GeminiLLM(BaseLLMProvider):
                 "GEMINI_API_KEY not set. "
                 "Add it to .env or export it in your shell."
             )
-        self._client = genai.Client(api_key=api_key)
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=GEMINI_HTTP_TIMEOUT_MS),
+        )
 
     def call(
         self,
@@ -100,6 +115,19 @@ class GeminiLLM(BaseLLMProvider):
                 )
             except Exception as exc:
                 elapsed_ms = int((time.monotonic() - start) * 1000)
+                if self._is_timeout(exc):
+                    log.warning(
+                        "Gemini API timeout (model=%s, limit=%ds) — returning empty result",
+                        resolved_model, GEMINI_HTTP_TIMEOUT_MS // 1000,
+                    )
+                    return LLMCallResult(
+                        raw_text="",
+                        input_tokens=0,
+                        output_tokens=0,
+                        latency_ms=elapsed_ms,
+                        model=resolved_model,
+                        provider="gemini",
+                    )
                 if self._is_rate_limit(exc) and attempt == 0:
                     log.warning(
                         "Gemini 429 rate-limited (model=%s) — "
@@ -160,6 +188,18 @@ class GeminiLLM(BaseLLMProvider):
             if GEMINI_RATE_LIMIT_SLEEP_SEC > 0:
                 time.sleep(GEMINI_RATE_LIMIT_SLEEP_SEC)
 
+            # Track Pro-model RPD usage and warn when approaching the daily limit.
+            if any(s in resolved_model.lower() for s in _PRO_MODEL_SUBSTRINGS):
+                global _PRO_CALL_COUNT
+                _PRO_CALL_COUNT += 1
+                if _PRO_CALL_COUNT >= _PRO_RPD_WARN_THRESHOLD:
+                    log.warning(
+                        "Approaching Gemini Pro daily limit: %d/%d calls used. "
+                        "Backtest may be throttled.",
+                        _PRO_CALL_COUNT,
+                        _PRO_RPD_LIMIT,
+                    )
+
             return LLMCallResult(
                 raw_text=raw_text,
                 input_tokens=input_tokens,
@@ -173,9 +213,21 @@ class GeminiLLM(BaseLLMProvider):
 
     @staticmethod
     def _is_rate_limit(exc: Exception) -> bool:
-        """Detect 429 / RESOURCE_EXHAUSTED errors from the Gemini SDK."""
+        """Detect 429 / quota errors from the Gemini SDK."""
         msg = str(exc).lower()
-        return "429" in msg or "resource_exhausted" in msg or "rate" in msg
+        return any(phrase in msg for phrase in [
+            "429", "resource_exhausted", "rate limit",
+            "quota exceeded", "too many requests",
+        ])
+
+    @staticmethod
+    def _is_timeout(exc: Exception) -> bool:
+        """Detect network timeout / stalled-connection errors."""
+        msg = str(exc).lower()
+        return any(phrase in msg for phrase in [
+            "timeout", "timed out", "deadline",
+            "connection reset", "connection aborted",
+        ])
 
     @staticmethod
     def _extract_token_counts(

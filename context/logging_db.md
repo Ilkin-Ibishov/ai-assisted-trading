@@ -9,202 +9,25 @@
 
 ---
 
-## SQLite Tables (11 total)
+## SQLite Tables (11 total) — full schemas in `db/schema.sql`
 
-### agent_calls — every LLM API call
-```sql
-CREATE TABLE agent_calls (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts            TEXT NOT NULL,
-    agent         TEXT NOT NULL,
-    model         TEXT NOT NULL,
-    prompt_version TEXT NOT NULL,
-    ticker        TEXT NOT NULL,
-    trade_date    TEXT NOT NULL,
-    input_tokens  INTEGER,
-    output_tokens INTEGER,
-    latency_ms    INTEGER,
-    cost_usd      REAL,
-    raw_prompt    TEXT,
-    raw_response  TEXT,
-    parsed_output TEXT
-);
-```
-
-### agent_signals — parsed AnalystOutput per ticker per day
-```sql
-CREATE TABLE agent_signals (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts            TEXT NOT NULL,
-    agent         TEXT NOT NULL,
-    ticker        TEXT NOT NULL,
-    trade_date    TEXT NOT NULL,
-    signal        INTEGER NOT NULL,        -- -1 | 0 | 1
-    confidence    REAL NOT NULL,
-    summary       TEXT,
-    key_fact      TEXT,
-    reasoning     TEXT,
-    prompt_version TEXT,
-    agent_call_id INTEGER REFERENCES agent_calls(id)
-);
-```
-
-### researcher_outputs — bull/bear theses
-```sql
-CREATE TABLE researcher_outputs (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts               TEXT NOT NULL,
-    side             TEXT NOT NULL,        -- "bull" | "bear"
-    ticker           TEXT NOT NULL,
-    trade_date       TEXT NOT NULL,
-    conviction       INTEGER,              -- 1-10
-    thesis           TEXT,
-    reasoning        TEXT,
-    key_catalyst     TEXT,
-    rebuttal         TEXT,
-    suggested_hold_days INTEGER,
-    prompt_version   TEXT,
-    agent_call_id    INTEGER REFERENCES agent_calls(id)
-);
-```
-
-### trader_decisions — final trader agent output
-```sql
-CREATE TABLE trader_decisions (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts             TEXT NOT NULL,
-    ticker         TEXT NOT NULL,
-    trade_date     TEXT NOT NULL,
-    decision       TEXT NOT NULL,          -- "BUY" | "SELL" | "HOLD"
-    confidence     REAL,
-    primary_reason TEXT,
-    hold_days      INTEGER,
-    reasoning      TEXT,
-    market_regime  TEXT,
-    bull_conviction INTEGER,
-    bear_conviction INTEGER,
-    prompt_version TEXT,
-    agent_call_id  INTEGER REFERENCES agent_calls(id)
-);
-```
-
-### trades — every order placed and closed
-```sql
-CREATE TABLE trades (
-    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    ticker            TEXT NOT NULL,
-    direction         TEXT NOT NULL,       -- "BUY" | "SELL"
-    status            TEXT NOT NULL,       -- "OPEN" | "CLOSED"
-    entry_ts          TEXT,
-    exit_ts           TEXT,
-    entry_price       REAL,
-    exit_price        REAL,
-    shares            REAL,
-    pnl_usd           REAL,
-    pnl_pct           REAL,
-    exit_reason       TEXT,
-    hold_days_target  INTEGER,
-    trader_decision_id INTEGER REFERENCES trader_decisions(id),
-    alpaca_order_id   TEXT
-);
-```
-
-### positions — currently open positions
-```sql
-CREATE TABLE positions (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    ticker       TEXT NOT NULL UNIQUE,
-    entry_ts     TEXT,
-    entry_price  REAL,
-    shares       REAL,
-    stop_price   REAL,
-    target_exit_date TEXT,
-    trade_id     INTEGER REFERENCES trades(id)
-);
-```
-
-### portfolio_snapshots — end-of-day portfolio state
-```sql
-CREATE TABLE portfolio_snapshots (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts              TEXT NOT NULL,
-    total_value_usd REAL,
-    cash_usd        REAL,
-    invested_usd    REAL,
-    drawdown_pct    REAL,
-    open_positions  INTEGER
-);
-```
-
-### prompt_versions — registry of all prompt versions
-```sql
-CREATE TABLE prompt_versions (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    agent       TEXT NOT NULL,
-    version     TEXT NOT NULL UNIQUE,
-    created_ts  TEXT NOT NULL,
-    notes       TEXT,
-    is_active   INTEGER DEFAULT 1
-);
-```
-
-### system_health — daily health check results
-```sql
-CREATE TABLE system_health (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts             TEXT NOT NULL,
-    claude_api_ok  INTEGER,
-    alpaca_api_ok  INTEGER,
-    yfinance_ok    INTEGER,
-    data_fresh     INTEGER,
-    kill_switch_on INTEGER,
-    notes          TEXT
-);
-```
-
-### pending_trades — trades awaiting dashboard approval (added Step 15a)
-```sql
-CREATE TABLE pending_trades (
-    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts                  TEXT NOT NULL,
-    ticker              TEXT NOT NULL,
-    direction           TEXT NOT NULL,
-    suggested_shares    INTEGER,
-    suggested_price     REAL,
-    conviction          INTEGER,
-    confidence          REAL,
-    primary_reason      TEXT,
-    hold_days           INTEGER,
-    status              TEXT DEFAULT 'pending',
-    expires_at          TEXT NOT NULL,
-    trader_decision_id  INTEGER REFERENCES trader_decisions(id),
-    approved_ts         TEXT,
-    rejected_ts         TEXT,
-    rejection_reason    TEXT
-);
-```
-
-### llm_response_cache — cached LLM responses for backtest replay (added Step 16.5)
-```sql
-CREATE TABLE llm_response_cache (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    cache_key      TEXT NOT NULL UNIQUE,
-    agent          TEXT NOT NULL,
-    prompt_version TEXT NOT NULL,
-    ticker         TEXT NOT NULL,
-    trade_date     TEXT NOT NULL,
-    model          TEXT NOT NULL,
-    raw_response   TEXT NOT NULL,
-    input_tokens   INTEGER,
-    output_tokens  INTEGER,
-    created_ts     TEXT NOT NULL
-);
-CREATE INDEX idx_cache_key ON llm_response_cache(cache_key);
-```
+| Table | Key columns | FK |
+|-------|-------------|-----|
+| `agent_calls` | agent, model, prompt_version, ticker, trade_date, tokens, cost, raw_prompt/response, parse_failed | — |
+| `agent_signals` | agent, ticker, trade_date, signal(-1/0/1), confidence, reasoning | → agent_calls |
+| `researcher_outputs` | side(bull/bear), ticker, trade_date, conviction(1-10), thesis | → agent_calls |
+| `trader_decisions` | ticker, trade_date, decision(BUY/SELL/HOLD), confidence, market_regime, bull/bear_conviction | → agent_calls |
+| `trades` | ticker, direction, status(OPEN/CLOSED), entry/exit price+ts, pnl, exit_reason | → trader_decisions |
+| `positions` | ticker(UNIQUE), entry_price, shares, stop_price, target_exit_date | → trades |
+| `portfolio_snapshots` | total_value, cash, invested, drawdown_pct, realized/unrealized_pnl, commission_paid | — |
+| `prompt_versions` | agent, version(UNIQUE), is_active | — |
+| `system_health` | claude/alpaca/yfinance_ok, data_fresh, kill_switch_on | — |
+| `pending_trades` | ticker, direction, shares, status(pending), expires_at, conviction, confidence | → trader_decisions |
+| `llm_response_cache` | cache_key(UNIQUE, indexed), agent, prompt_version, raw_response | — |
 
 ---
 
-## db.py Public Functions (21 total)
+## db.py Public Functions (29 total)
 
 ### Core insert/query (Steps 2-14)
 ```python
@@ -239,6 +62,13 @@ def get_today_signals(trade_date=None) -> list[dict]: ...
 def get_ticker_detail(ticker, trade_date=None) -> dict: ...
 def get_cost_summary() -> dict: ...
 def get_latest_health_check() -> dict | None: ...
+def get_latest_snapshot(*, db_path=None) -> dict | None: ...  # most recent portfolio_snapshots row
+```
+
+### Parse failure tracking (Step 17)
+```python
+def update_agent_call_parse_status(agent_call_id, parse_failed) -> None: ...
+def get_parse_failure_rate(*, db_path=None) -> dict: ...
 ```
 
 ### Cache (Step 16.5)

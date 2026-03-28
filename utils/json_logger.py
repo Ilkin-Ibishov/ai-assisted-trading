@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +19,10 @@ log = logging.getLogger(__name__)
 
 
 def _log_dir() -> Path:
-    """Resolve the log directory from config, defaulting to 'logs'."""
+    """Resolve the log directory from LOG_DIR env var, config, or 'logs' fallback."""
+    env = os.environ.get("LOG_DIR")
+    if env:
+        return Path(env)
     try:
         cfg = load_config()
         return Path(cfg["logging"]["log_dir"])

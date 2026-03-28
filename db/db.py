@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-_DEFAULT_DB_PATH = Path("db/trading.db")
+_DEFAULT_DB_PATH = Path(os.environ.get("DB_PATH", "db/trading.db"))
 _SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 # ---------------------------------------------------------------------------
@@ -125,14 +126,19 @@ def init_db(db_path: Path | None = None) -> None:
         conn.executescript(schema_sql)
 
         # ----- Column migrations (safe on fresh + existing DBs) -----
-        try:
-            conn.execute(
-                "ALTER TABLE agent_calls "
-                "ADD COLUMN parse_failed INTEGER NOT NULL DEFAULT 0"
-            )
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # column already exists — expected on fresh databases
+        _migrations = [
+            "ALTER TABLE agent_calls ADD COLUMN parse_failed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE portfolio_snapshots ADD COLUMN starting_capital REAL",
+            "ALTER TABLE portfolio_snapshots ADD COLUMN realized_pnl REAL",
+            "ALTER TABLE portfolio_snapshots ADD COLUMN unrealized_pnl REAL",
+            "ALTER TABLE portfolio_snapshots ADD COLUMN commission_paid REAL",
+        ]
+        for _sql in _migrations:
+            try:
+                conn.execute(_sql)
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass  # column already exists — safe to ignore
 
         conn.close()
         log.info("Database initialised at %s", path)
@@ -423,6 +429,7 @@ def open_trade(
     Returns the trade row id.
     """
     now = _utcnow()
+    conn = None
     try:
         conn = _connect(db_path)
         cur = conn.execute(
@@ -452,6 +459,8 @@ def open_trade(
         conn.close()
         return trade_id  # type: ignore[return-value]
     except sqlite3.Error as exc:
+        if conn is not None:
+            conn.close()
         log.error("open_trade failed for %s: %s", ticker, exc)
         return -1
 
@@ -737,6 +746,10 @@ def insert_portfolio_snapshot(
     drawdown_pct: float,
     open_positions: int,
     *,
+    starting_capital: float | None = None,
+    realized_pnl: float | None = None,
+    unrealized_pnl: float | None = None,
+    commission_paid: float | None = None,
     db_path: Path | None = None,
 ) -> None:
     """Record an end-of-day portfolio snapshot."""
@@ -745,14 +758,32 @@ def insert_portfolio_snapshot(
         conn.execute(
             """INSERT INTO portfolio_snapshots
                (ts, total_value_usd, cash_usd, invested_usd,
-                drawdown_pct, open_positions)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (_utcnow(), total_value, cash, invested, drawdown_pct, open_positions),
+                drawdown_pct, open_positions,
+                starting_capital, realized_pnl, unrealized_pnl, commission_paid)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                _utcnow(), total_value, cash, invested, drawdown_pct, open_positions,
+                starting_capital, realized_pnl, unrealized_pnl, commission_paid,
+            ),
         )
         conn.commit()
         conn.close()
     except sqlite3.Error as exc:
         log.error("insert_portfolio_snapshot failed: %s", exc)
+
+
+def get_latest_snapshot(*, db_path: Path | None = None) -> dict | None:
+    """Return the most recent portfolio snapshot, or None if no snapshots exist."""
+    try:
+        conn = _connect(db_path)
+        row = conn.execute(
+            "SELECT * FROM portfolio_snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        conn.close()
+        return dict(row) if row else None
+    except sqlite3.Error as exc:
+        log.error("get_latest_snapshot failed: %s", exc)
+        return None
 
 
 def insert_health_check(

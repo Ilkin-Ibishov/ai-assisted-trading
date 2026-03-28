@@ -10,6 +10,7 @@ Usage:
 import argparse
 import json
 import logging
+import os
 import random
 import sqlite3
 import sys
@@ -39,6 +40,9 @@ log = logging.getLogger(__name__)
 
 
 def _get_db_path(cfg: dict) -> Path:
+    env = os.environ.get("DB_PATH")
+    if env:
+        return Path(env)
     return Path(cfg["logging"]["db_path"])
 
 

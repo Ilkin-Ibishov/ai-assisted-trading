@@ -15,11 +15,14 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+import pandas as pd
+
 from risk.risk_manager import (
     PortfolioState,
     RiskDecision,
     position_pct,
     calculate_shares,
+    calculate_stop_price,
     evaluate_trade,
     check_stop_losses,
     check_kill_switch,
@@ -175,3 +178,66 @@ def test_stop_price_calculated_correctly():
     rd = evaluate_trade("BUY", "AAPL", portfolio, [], 150.0, 8)
     assert rd.approved is True
     assert rd.stop_price == 144.0
+
+
+# ═══════════════════════════════════════════════════════════════
+# ATR-based stop-loss
+# ═══════════════════════════════════════════════════════════════
+
+
+def _make_atr_df(
+    n_rows: int = 20,
+    base_price: float = 200.0,
+    daily_range: float = 6.0,
+) -> pd.DataFrame:
+    """Build OHLCV DataFrame with known daily high-low range for ATR testing."""
+    dates = pd.date_range("2022-01-01", periods=n_rows, freq="B")
+    closes = [base_price] * n_rows
+    highs  = [base_price + daily_range / 2] * n_rows
+    lows   = [base_price - daily_range / 2] * n_rows
+    return pd.DataFrame(
+        {"open": closes, "high": highs, "low": lows,
+         "close": closes, "volume": [50_000_000] * n_rows},
+        index=dates,
+    )
+
+
+def test_atr_stop_wider_than_fixed_in_volatile_market():
+    # ATR14 ≈ 6 on $200 stock → atr_stop = 200 - 2.5*6 = 185 (7.5% below)
+    # Fixed 4% stop = 192. ATR stop must be lower (wider) than fixed.
+    df = _make_atr_df(n_rows=20, base_price=200.0, daily_range=6.0)
+    trade_date = "2022-02-01"  # after last df date so all rows pass the filter
+    stop = calculate_stop_price(200.0, "MSFT", trade_date, "BUY", ohlcv_df=df)
+    assert stop is not None, "ATR stop should be computable with 20 rows of data"
+    fixed_stop = 200.0 * 0.96  # 4% fixed
+    assert stop < fixed_stop, f"ATR stop {stop} should be wider (lower) than fixed {fixed_stop}"
+
+
+def test_atr_stop_respects_floor():
+    # daily_range=0.2 → ATR14 ≈ 0.2 → atr_stop ≈ 199.5 (0.25% below)
+    # Floor = 3% → clamped to 200 * 0.97 = 194.0
+    df = _make_atr_df(n_rows=20, base_price=200.0, daily_range=0.2)
+    trade_date = "2022-02-01"
+    stop = calculate_stop_price(200.0, "TEST", trade_date, "BUY", ohlcv_df=df)
+    assert stop is not None
+    floor = round(200.0 * (1 - 0.03), 2)
+    assert abs(stop - floor) < 0.05, f"Expected floor {floor}, got {stop}"
+
+
+def test_atr_stop_respects_ceiling():
+    # daily_range=30 → ATR14 ≈ 30 → atr_stop = 200 - 75 = 125 (37.5% below)
+    # Ceiling = 10% → clamped to 200 * 0.90 = 180.0
+    df = _make_atr_df(n_rows=20, base_price=200.0, daily_range=30.0)
+    trade_date = "2022-02-01"
+    stop = calculate_stop_price(200.0, "TEST", trade_date, "BUY", ohlcv_df=df)
+    assert stop is not None
+    ceiling = round(200.0 * (1 - 0.10), 2)
+    assert abs(stop - ceiling) < 0.05, f"Expected ceiling {ceiling}, got {stop}"
+
+
+def test_atr_stop_falls_back_on_insufficient_data():
+    # Only 5 rows — not enough for ATR14 (needs 14 minimum)
+    df = _make_atr_df(n_rows=5, base_price=200.0, daily_range=6.0)
+    trade_date = "2022-02-01"
+    stop = calculate_stop_price(200.0, "TEST", trade_date, "BUY", ohlcv_df=df)
+    assert stop is None, "Should return None with < 14 rows, signalling fixed fallback"

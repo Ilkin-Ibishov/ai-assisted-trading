@@ -125,6 +125,58 @@ def test_one_low_conviction_not_overridden(mock_llm_response):
 
 
 # ═══════════════════════════════════════════════════════════════
+# Conviction delta gate
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_tied_conviction_forced_to_hold(mock_llm_response):
+    """bull=7, bear=7 (delta=0) → must be HOLD regardless of LLM output."""
+    result = _run_trader(
+        mock_llm_response,
+        _valid_trader_json(decision="BUY", confidence=0.72),
+        bull_thesis={"conviction": 7},
+        bear_thesis={"conviction": 7},
+    )
+    assert result.decision == "HOLD"
+
+
+def test_delta_one_forced_to_hold(mock_llm_response):
+    """bull=7, bear=6 (delta=1) → must be HOLD."""
+    result = _run_trader(
+        mock_llm_response,
+        _valid_trader_json(decision="BUY", confidence=0.72),
+        bull_thesis={"conviction": 7},
+        bear_thesis={"conviction": 6},
+    )
+    assert result.decision == "HOLD"
+
+
+def test_delta_two_passes_through(mock_llm_response):
+    """bull=8, bear=6 (delta=2) → BUY allowed (delta >= min_conviction_delta)."""
+    result = _run_trader(
+        mock_llm_response,
+        _valid_trader_json(decision="BUY", confidence=0.72),
+        bull_thesis={"conviction": 8},
+        bear_thesis={"conviction": 6},
+    )
+    assert result.decision == "BUY"
+
+
+def test_conviction_delta_configurable(mock_llm_response):
+    """min_conviction_delta from config is respected — set to 3, delta=2 → HOLD."""
+    agent = Trader()
+    agent._cfg = {**agent._cfg, "risk": {**agent._cfg.get("risk", {}), "min_conviction_delta": 3}}
+    fake = mock_llm_response(_valid_trader_json(decision="BUY", confidence=0.72))
+    with patch.object(agent, "_call_llm", return_value=fake):
+        result = agent.analyze(
+            "AAPL", "2024-03-15",
+            bull_thesis={"conviction": 8},
+            bear_thesis={"conviction": 6},
+        )
+    assert result.decision == "HOLD"
+
+
+# ═══════════════════════════════════════════════════════════════
 # Reasoning preservation
 # ═══════════════════════════════════════════════════════════════
 

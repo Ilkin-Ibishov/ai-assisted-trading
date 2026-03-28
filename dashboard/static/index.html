@@ -56,8 +56,10 @@
         <a onclick="navigate('pending')"   class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="pending">Pending Trades</a>
         <a onclick="navigate('positions')" class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="positions">Positions</a>
         <a onclick="navigate('history')"   class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="history">Trade History</a>
+        <a onclick="navigate('backtest')" class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="backtest">Backtest</a>
         <a onclick="navigate('costs')"     class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="costs">API Costs</a>
         <a onclick="navigate('health')"    class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="health">System Health</a>
+        <a onclick="navigate('logs')"      class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="logs">Logs</a>
       </div>
       <!-- Health indicators (always visible) -->
       <div id="health-sidebar" class="p-4 border-t border-border text-xs space-y-1.5">
@@ -168,6 +170,7 @@ function updateNavHighlight() {
 function clearIntervals() {
   if (pendingCountdownInterval) { clearInterval(pendingCountdownInterval); pendingCountdownInterval = null; }
   if (autoRefreshInterval) { clearInterval(autoRefreshInterval); autoRefreshInterval = null; }
+  if (backtestPollInterval) { clearInterval(backtestPollInterval); backtestPollInterval = null; }
 }
 
 function renderView() {
@@ -177,8 +180,10 @@ function renderView() {
     positions: renderPositions,
     ticker: renderTickerDetail,
     history: renderHistory,
+    backtest: renderBacktest,
     costs: renderCosts,
     health: renderHealth,
+    logs: renderLogs,
   };
   (fns[currentView] || renderUniverse)();
 }
@@ -352,8 +357,25 @@ async function renderPositions() {
   refreshHealth();
   const $c = document.getElementById('content');
   try {
-    const data = await fetchJSON('/api/positions');
-    const pos = data.positions || [];
+    const [posData, pfData] = await Promise.all([
+      fetchJSON('/api/positions'),
+      fetchJSON('/api/portfolio'),
+    ]);
+    const pos = posData.positions || [];
+    const snap = pfData.snapshot;
+
+    // Portfolio summary card
+    let summaryHtml = '';
+    if (snap) {
+      const ddClass = snap.drawdown_pct > 5 ? 'text-red-400' : snap.drawdown_pct > 2 ? 'text-yellow-400' : 'text-green-400';
+      summaryHtml = `
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+          ${portfolioCard('Total Value', fmt$(snap.total_value_usd))}
+          ${portfolioCard('Cash', fmt$(snap.cash_usd))}
+          ${portfolioCard('Unrealized P&L', fmt$(snap.unrealized_pnl), pnlClass(snap.unrealized_pnl))}
+          ${portfolioCard('Drawdown', (snap.drawdown_pct != null ? snap.drawdown_pct.toFixed(2) + '%' : '—'), ddClass)}
+        </div>`;
+    }
 
     let rows = '';
     for (const p of pos) {
@@ -371,13 +393,21 @@ async function renderPositions() {
       rows = `<tr><td colspan="6" class="px-3 py-8 text-center text-muted">No open positions</td></tr>`;
     }
 
-    $c.innerHTML = sectionTitle('Open Positions') +
+    $c.innerHTML = sectionTitle('Open Positions') + summaryHtml +
       tableWrap(['Ticker', 'Entry', 'Shares', 'Stop', 'Target Exit', 'Trade ID'], rows);
   } catch (e) {
     $c.innerHTML = `<p class="text-red-400">Error loading positions: ${e.message}</p>`;
   }
 
   autoRefreshInterval = setInterval(() => { if (currentView === 'positions') renderPositions(); }, 60000);
+}
+
+function portfolioCard(label, value, colorClass = 'text-gray-100') {
+  return `
+    <div class="bg-panel border border-border rounded-lg p-4">
+      <div class="text-muted text-xs font-bold tracking-wider mb-1">${label.toUpperCase()}</div>
+      <div class="text-xl font-bold ${colorClass}">${value}</div>
+    </div>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -540,9 +570,56 @@ async function renderHealth() {
           <h3 class="text-sm font-bold text-muted mb-3">SERVICE STATUS</h3>
           ${checksHtml}
         </div>
+        <div id="scheduler-panel" class="bg-panel border border-border rounded-lg p-4">
+          <h3 class="text-sm font-bold text-muted mb-3">SCHEDULER</h3>
+          <div class="text-sm text-muted">Loading…</div>
+        </div>
+        <div class="bg-panel border border-border rounded-lg p-4">
+          <h3 class="text-sm font-bold text-muted mb-3">TELEGRAM ALERTS</h3>
+          <div class="flex items-center gap-4">
+            <button onclick="testTelegram()" class="bg-blue-700 hover:bg-blue-600 text-white text-xs px-3 py-1 rounded">Test Telegram</button>
+            <span id="telegram-test-result" class="text-xs text-muted"></span>
+          </div>
+        </div>
       </div>`;
+    // Populate scheduler panel
+    loadSchedulerStatus();
   } catch (e) {
     $c.innerHTML = `<p class="text-red-400">Error loading health: ${e.message}</p>`;
+  }
+}
+
+async function loadSchedulerStatus() {
+  const panel = document.getElementById('scheduler-panel');
+  if (!panel) return;
+  try {
+    const data = await fetchJSON('/api/scheduler/status');
+    const dot = data.alive
+      ? '<span class="w-2 h-2 rounded-full bg-green-400 inline-block"></span> <span class="text-green-400">Running</span>'
+      : '<span class="w-2 h-2 rounded-full bg-red-500 inline-block"></span> <span class="text-red-400">Stopped</span>';
+    let jobsHtml = '';
+    if (data.jobs && data.jobs.length) {
+      jobsHtml = '<div class="mt-2 space-y-1">' + data.jobs.map(j =>
+        `<div class="text-xs"><span class="text-gray-300">${j.name}</span> <span class="text-muted ml-2">next: ${j.next_run || '—'}</span></div>`
+      ).join('') + '</div>';
+    }
+    panel.innerHTML = `
+      <h3 class="text-sm font-bold text-muted mb-3">SCHEDULER</h3>
+      <div class="flex items-center gap-2 text-sm">${dot}</div>
+      ${jobsHtml}`;
+  } catch {
+    panel.innerHTML = `<h3 class="text-sm font-bold text-muted mb-3">SCHEDULER</h3><div class="text-xs text-muted">Could not load status</div>`;
+  }
+}
+
+async function testTelegram() {
+  const el = document.getElementById('telegram-test-result');
+  if (el) el.textContent = 'Sending…';
+  try {
+    const data = await fetchJSON('/api/telegram/test', { method: 'POST' });
+    if (el) el.textContent = data.success ? '✅ ' + data.message : '❌ ' + data.message;
+  } catch (e) {
+    if (el) el.textContent = '❌ Request failed: ' + e.message;
   }
 }
 
@@ -599,7 +676,131 @@ async function renderHistory() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Cost Summary
+// 7. Backtest
+// ---------------------------------------------------------------------------
+let backtestPollInterval = null;
+
+async function renderBacktest() {
+  refreshHealth();
+  const $c = document.getElementById('content');
+
+  const defaultTickers = 'AAPL,MSFT,GOOGL,AMZN,NVDA,META,TSLA,JPM,V,UNH,XOM,LLY,JNJ,WMT,MA,PG,HD,MRK,AVGO,CVX';
+
+  $c.innerHTML = `
+    ${sectionTitle('Backtest')}
+    <div class="bg-panel border border-border rounded-lg p-4 mb-4">
+      <h3 class="text-sm font-bold text-muted mb-3">RUN BACKTEST</h3>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+        <div>
+          <label class="block text-xs text-muted mb-1">Split</label>
+          <select id="bt-split" class="w-full bg-surface border border-border rounded px-3 py-2 text-sm text-gray-200">
+            <option value="train">Train (2018–2021)</option>
+            <option value="validate" selected>Validate (2022–2023)</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs text-muted mb-1">Starting Capital ($)</label>
+          <input id="bt-capital" type="number" value="6000" min="100" class="w-full bg-surface border border-border rounded px-3 py-2 text-sm text-gray-200">
+        </div>
+        <div>
+          <label class="block text-xs text-muted mb-1">Tickers (comma-separated)</label>
+          <input id="bt-tickers" type="text" value="${defaultTickers}" class="w-full bg-surface border border-border rounded px-3 py-2 text-sm text-gray-200">
+        </div>
+      </div>
+      <button id="bt-run-btn" onclick="startBacktest()" class="bg-blue-700 hover:bg-blue-600 text-white text-sm px-4 py-2 rounded">Run Backtest</button>
+    </div>
+    <div id="bt-status" class="bg-panel border border-border rounded-lg p-4">
+      <div class="text-muted text-sm">No backtest running</div>
+    </div>`;
+
+  // Check if one is already running
+  try {
+    const st = await fetchJSON('/api/backtest/status');
+    if (st.running) startBacktestPolling();
+    else if (st.result) renderBacktestResult(st.result);
+    else if (st.error) renderBacktestError(st.error);
+  } catch {}
+}
+
+async function startBacktest() {
+  const split = document.getElementById('bt-split').value;
+  const capital = parseFloat(document.getElementById('bt-capital').value) || 6000;
+  const tickersRaw = document.getElementById('bt-tickers').value.trim();
+  const tickers = tickersRaw ? tickersRaw.split(',').map(t => t.trim()).filter(Boolean) : null;
+
+  const btn = document.getElementById('bt-run-btn');
+  btn.disabled = true;
+  btn.textContent = 'Starting…';
+
+  try {
+    await fetchJSON('/api/backtest/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ split, starting_capital: capital, tickers }),
+    });
+    startBacktestPolling();
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = 'Run Backtest';
+    const el = document.getElementById('bt-status');
+    if (el) el.innerHTML = `<div class="text-red-400 text-sm">${e.message}</div>`;
+  }
+}
+
+function startBacktestPolling() {
+  const el = document.getElementById('bt-status');
+  const btn = document.getElementById('bt-run-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Running…'; }
+  if (el) el.innerHTML = '<div class="flex items-center gap-3"><div class="spinner"></div><span class="text-muted text-sm">Backtest running…</span></div>';
+
+  if (backtestPollInterval) clearInterval(backtestPollInterval);
+  backtestPollInterval = setInterval(async () => {
+    try {
+      const st = await fetchJSON('/api/backtest/status');
+      if (!st.running) {
+        clearInterval(backtestPollInterval);
+        backtestPollInterval = null;
+        if (btn) { btn.disabled = false; btn.textContent = 'Run Backtest'; }
+        if (st.result) renderBacktestResult(st.result);
+        else if (st.error) renderBacktestError(st.error);
+      }
+    } catch {}
+  }, 5000);
+}
+
+function renderBacktestResult(r) {
+  const el = document.getElementById('bt-status');
+  if (!el) return;
+
+  const metrics = [
+    ['Total Trades', r.total_trades ?? '—'],
+    ['Win Rate', r.win_rate != null ? (r.win_rate * 100).toFixed(1) + '%' : '—'],
+    ['Net P&L', fmt$(r.net_pnl)],
+    ['Return %', r.total_return_pct != null ? r.total_return_pct.toFixed(2) + '%' : '—'],
+    ['Sharpe Ratio', r.sharpe_ratio != null ? r.sharpe_ratio.toFixed(3) : '—'],
+    ['Max Drawdown', r.max_drawdown_pct != null ? r.max_drawdown_pct.toFixed(2) + '%' : '—'],
+    ['Final Capital', fmt$(r.final_capital)],
+    ['Avg Hold Days', r.avg_hold_days != null ? r.avg_hold_days.toFixed(1) : '—'],
+  ];
+
+  const cards = metrics.map(([label, val]) => `
+    <div class="bg-surface border border-border rounded p-3">
+      <div class="text-muted text-xs font-bold tracking-wider mb-1">${label.toUpperCase()}</div>
+      <div class="text-lg font-bold text-gray-100">${val}</div>
+    </div>`).join('');
+
+  el.innerHTML = `
+    <h3 class="text-sm font-bold text-muted mb-3">RESULTS</h3>
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">${cards}</div>`;
+}
+
+function renderBacktestError(err) {
+  const el = document.getElementById('bt-status');
+  if (el) el.innerHTML = `<div class="text-red-400 text-sm"><span class="font-bold">Error:</span> ${err}</div>`;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Cost Summary
 // ---------------------------------------------------------------------------
 async function renderCosts() {
   refreshHealth();
@@ -639,6 +840,100 @@ function costCard(label, value, isCount = false) {
       <div class="text-muted text-xs font-bold tracking-wider mb-1">${label.toUpperCase()}</div>
       <div class="text-xl font-bold text-gray-100">${display}</div>
     </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// 10. Logs
+// ---------------------------------------------------------------------------
+async function renderLogs() {
+  refreshHealth();
+  const $c = document.getElementById('content');
+
+  $c.innerHTML = `
+    ${sectionTitle('Log Viewer')}
+    <div class="flex items-center gap-3 mb-4">
+      <label class="text-xs text-muted">Date:</label>
+      <input id="log-date" type="date" value="${new Date().toISOString().slice(0,10)}"
+             class="bg-surface border border-border rounded px-2 py-1 text-sm text-gray-200"
+             onchange="loadLogs()">
+      <label class="text-xs text-muted ml-2">Lines:</label>
+      <select id="log-lines" class="bg-surface border border-border rounded px-2 py-1 text-sm text-gray-200" onchange="loadLogs()">
+        <option value="50">50</option>
+        <option value="100" selected>100</option>
+        <option value="200">200</option>
+        <option value="500">500</option>
+      </select>
+      <span id="log-count" class="text-xs text-muted ml-auto"></span>
+    </div>
+    <div id="log-container" class="bg-panel border border-border rounded-lg p-3 overflow-auto" style="max-height: 70vh;">
+      <div class="text-muted text-sm">Loading…</div>
+    </div>`;
+
+  await loadLogs();
+  autoRefreshInterval = setInterval(() => { if (currentView === 'logs') loadLogs(); }, 10000);
+}
+
+async function loadLogs() {
+  const dateEl = document.getElementById('log-date');
+  const linesEl = document.getElementById('log-lines');
+  const container = document.getElementById('log-container');
+  const countEl = document.getElementById('log-count');
+  if (!dateEl || !container) return;
+
+  const date = dateEl.value;
+  const lines = linesEl ? linesEl.value : 100;
+
+  try {
+    const data = await fetchJSON(`/api/logs?date=${date}&lines=${lines}`);
+    if (countEl) countEl.textContent = `${data.count} entries`;
+
+    if (!data.entries || !data.entries.length) {
+      container.innerHTML = '<div class="text-muted text-sm">No log entries for this date</div>';
+      return;
+    }
+
+    const html = data.entries.map(e => {
+      if (e.raw) return `<div class="text-xs text-gray-500 py-0.5">${escHtml(e.raw)}</div>`;
+      const ts = e.ts || e.timestamp || '';
+      const agent = e.agent || '';
+      const model = e.model || '';
+      const ticker = e.ticker || '';
+      const cost = e.cost_usd != null ? '$' + Number(e.cost_usd).toFixed(4) : '';
+      const tokens = (e.input_tokens || e.output_tokens)
+        ? `${e.input_tokens || 0}→${e.output_tokens || 0}tok`
+        : '';
+
+      return `<div class="text-xs py-1 border-b border-border/50 flex gap-3 hover:bg-surface/50">
+        <span class="text-muted w-44 flex-shrink-0">${escHtml(ts)}</span>
+        <span class="text-blue-400 w-24 flex-shrink-0">${escHtml(agent)}</span>
+        <span class="text-gray-400 w-16 flex-shrink-0">${escHtml(ticker)}</span>
+        <span class="text-gray-500 w-32 flex-shrink-0">${escHtml(model)}</span>
+        <span class="text-yellow-400 w-20 flex-shrink-0">${tokens}</span>
+        <span class="text-green-400 w-16 flex-shrink-0">${cost}</span>
+      </div>`;
+    }).join('');
+
+    container.innerHTML = `
+      <div class="text-xs py-1 border-b border-border flex gap-3 font-bold text-muted mb-1">
+        <span class="w-44 flex-shrink-0">TIMESTAMP</span>
+        <span class="w-24 flex-shrink-0">AGENT</span>
+        <span class="w-16 flex-shrink-0">TICKER</span>
+        <span class="w-32 flex-shrink-0">MODEL</span>
+        <span class="w-20 flex-shrink-0">TOKENS</span>
+        <span class="w-16 flex-shrink-0">COST</span>
+      </div>
+      ${html}`;
+
+    // Auto-scroll to bottom
+    container.scrollTop = container.scrollHeight;
+  } catch (e) {
+    container.innerHTML = `<div class="text-red-400 text-sm">Error loading logs: ${e.message}</div>`;
+  }
+}
+
+function escHtml(str) {
+  if (!str) return '';
+  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
 // ---------------------------------------------------------------------------

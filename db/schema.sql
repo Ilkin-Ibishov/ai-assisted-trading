@@ -98,13 +98,17 @@ CREATE TABLE IF NOT EXISTS positions (
 );
 
 CREATE TABLE IF NOT EXISTS portfolio_snapshots (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts              TEXT    NOT NULL,
-    total_value_usd REAL,
-    cash_usd        REAL,
-    invested_usd    REAL,
-    drawdown_pct    REAL,
-    open_positions  INTEGER
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts               TEXT    NOT NULL,
+    total_value_usd  REAL,
+    cash_usd         REAL,
+    invested_usd     REAL,
+    drawdown_pct     REAL,
+    open_positions   INTEGER,
+    starting_capital REAL,
+    realized_pnl     REAL,
+    unrealized_pnl   REAL,
+    commission_paid  REAL
 );
 
 CREATE TABLE IF NOT EXISTS prompt_versions (

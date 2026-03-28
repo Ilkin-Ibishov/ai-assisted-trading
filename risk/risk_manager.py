@@ -12,6 +12,14 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import pandas as pd
+
+try:
+    import talib as _talib
+    _TALIB_AVAILABLE = True
+except ImportError:
+    _TALIB_AVAILABLE = False
+
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
@@ -98,6 +106,98 @@ def calculate_shares(
 
 
 # ---------------------------------------------------------------------------
+# ATR-based stop-loss calculation
+# ---------------------------------------------------------------------------
+
+
+def calculate_stop_price(
+    entry_price: float,
+    ticker: str,
+    trade_date: str,
+    direction: str,
+    *,
+    ohlcv_df: pd.DataFrame | None = None,
+) -> float | None:
+    """Compute ATR-based stop-loss price, clamped to [min_pct, max_pct] of entry.
+
+    Uses ATR14 × atr_stop_multiplier from config. For BUY, stop is below entry;
+    for SELL (short), stop is above entry. Returns None when ATR cannot be computed
+    — the caller should fall back to the fixed stop_loss_pct.
+
+    Args:
+        entry_price: Trade entry price.
+        ticker: Ticker symbol, used to load OHLCV when ohlcv_df is None.
+        trade_date: YYYY-MM-DD — OHLCV is filtered strictly before this date.
+        direction: "BUY" or "SELL".
+        ohlcv_df: Optional pre-loaded DataFrame (used in tests to avoid file I/O).
+
+    Returns:
+        Clamped stop price, or None if ATR cannot be computed.
+    """
+    cfg = load_config()
+    risk = cfg["risk"]
+
+    if not risk.get("atr_stop_enabled", False):
+        return None
+
+    if not _TALIB_AVAILABLE:
+        log.warning("TA-Lib not available — ATR stop unavailable for %s", ticker)
+        return None
+
+    if ohlcv_df is None:
+        from pipeline.pipeline import load_ohlcv, _filter_ohlcv_before
+        raw_df = load_ohlcv(ticker)
+        if raw_df is None or raw_df.empty:
+            log.warning("No OHLCV data for ATR stop on %s — using fixed pct", ticker)
+            return None
+        df = _filter_ohlcv_before(raw_df, trade_date)
+    else:
+        from pipeline.pipeline import _filter_ohlcv_before
+        df = _filter_ohlcv_before(ohlcv_df, trade_date)
+
+    if len(df) < 14:
+        log.warning(
+            "Insufficient OHLCV rows (%d < 14) for ATR on %s — using fixed pct",
+            len(df), ticker,
+        )
+        return None
+
+    try:
+        high  = df["high"].values.astype(float)
+        low   = df["low"].values.astype(float)
+        close = df["close"].values.astype(float)
+        atr_series = _talib.ATR(high, low, close, timeperiod=14)
+        atr14 = float(atr_series[-1])
+        if atr14 != atr14 or atr14 <= 0:  # NaN check (NaN != NaN) or zero
+            log.warning("ATR14=%.4f is invalid for %s — using fixed pct", atr14, ticker)
+            return None
+    except Exception as exc:
+        log.warning("ATR computation failed for %s: %s — using fixed pct", ticker, exc)
+        return None
+
+    mult    = float(risk.get("atr_stop_multiplier", 2.5))
+    min_pct = float(risk.get("atr_stop_min_pct", 0.03))
+    max_pct = float(risk.get("atr_stop_max_pct", 0.10))
+
+    if direction == "BUY":
+        atr_stop = entry_price - mult * atr14
+        min_stop = entry_price * (1 - min_pct)  # 3% below — floor (closest stop)
+        max_stop = entry_price * (1 - max_pct)  # 10% below — ceiling (farthest stop)
+        stop = max(max_stop, min(min_stop, atr_stop))
+    else:  # SELL / short
+        atr_stop = entry_price + mult * atr14
+        min_stop = entry_price * (1 + min_pct)
+        max_stop = entry_price * (1 + max_pct)
+        stop = min(max_stop, max(min_stop, atr_stop))
+
+    log.info(
+        "ATR stop %s %s: entry=%.2f ATR14=%.4f atr_stop=%.2f final=%.2f",
+        direction, ticker, entry_price, atr14, atr_stop, stop,
+    )
+    return round(stop, 2)
+
+
+# ---------------------------------------------------------------------------
 # Trade approval
 # ---------------------------------------------------------------------------
 
@@ -111,16 +211,19 @@ def evaluate_trade(
     conviction: int,
     *,
     earnings_near: bool = False,
+    long_only: bool | None = None,
+    trade_date: str | None = None,
 ) -> RiskDecision:
     """Run all risk checks and return an approval or rejection.
 
     Checks (in order):
         1. Kill switch active?
         2. Decision is HOLD? (no trade needed)
-        3. Conviction too low?
-        4. Already holding this ticker?
-        5. Max portfolio exposure would be breached?
-        6. Position size calculation → approve
+        3. Long-only mode blocks SELL (no short selling)?
+        4. Conviction too low?
+        5. Already holding this ticker?
+        6. Max portfolio exposure would be breached?
+        7. Position size calculation → approve
     """
     cfg = load_config()
     risk = cfg["risk"]
@@ -141,6 +244,16 @@ def evaluate_trade(
             approved_shares=None,
             stop_price=None,
             notes="",
+        )
+
+    _long_only = long_only if long_only is not None else risk.get("long_only", False)
+    if _long_only and decision_str == "SELL":
+        return RiskDecision(
+            approved=False,
+            rejection_reason="long_only: no short selling",
+            approved_shares=None,
+            stop_price=None,
+            notes="Set risk.long_only=false in config to enable short positions",
         )
 
     min_conviction = risk["min_conviction_to_trade"]
@@ -189,16 +302,26 @@ def evaluate_trade(
                   f"new position: ${new_position_value:,.0f}",
         )
 
+    atr_stop: float | None = None
+    if trade_date is not None:
+        atr_stop = calculate_stop_price(entry_price, ticker, trade_date, decision_str)
+
     stop_loss_pct = risk["stop_loss_pct"]
-    if decision_str == "BUY":
+    if atr_stop is not None:
+        stop_price = atr_stop
+        stop_method = "ATR"
+    elif decision_str == "BUY":
         stop_price = round(entry_price * (1 - stop_loss_pct), 2)
+        stop_method = "fixed"
     else:
         stop_price = round(entry_price * (1 + stop_loss_pct), 2)
+        stop_method = "fixed"
 
     notes_parts = [f"Conviction {conviction}/10"]
     if earnings_near:
         notes_parts.append("earnings proximity — position reduced")
     notes_parts.append(f"position {shares} shares @ ${entry_price:.2f}")
+    notes_parts.append(f"stop={stop_price:.2f} ({stop_method})")
 
     return RiskDecision(
         approved=True,

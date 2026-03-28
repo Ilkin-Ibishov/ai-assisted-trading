@@ -26,6 +26,12 @@ if _PROJECT_ROOT not in sys.path:
 import pandas as pd
 
 from config.loader import load_config
+from db.db import (
+    init_db as db_init_db,
+    open_trade as db_open_trade,
+    close_trade as db_close_trade,
+    insert_portfolio_snapshot as db_insert_snapshot,
+)
 from pipeline.pipeline import load_ohlcv, _filter_ohlcv_before, get_daily_snapshot
 from pipeline.orchestrator import (
     compute_market_regime,
@@ -52,6 +58,7 @@ class BacktestPosition:
     entry_date: str
     hold_days_target: int
     days_held: int = 0
+    trade_id: int = 0       # SQLite trades.id; 0 means not yet persisted
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +144,9 @@ def _open_position(
     positions: dict[str, BacktestPosition],
     portfolio: PortfolioState,
     commission: float,
+    *,
+    trader_decision_id: int | None = None,
+    db_path: Path | None = None,
 ) -> float:
     """Open a new position, deduct cash, return commission paid."""
     comm = entry_price * shares * commission
@@ -146,7 +156,7 @@ def _open_position(
     else:
         portfolio.cash += (entry_price * shares - comm)
 
-    positions[ticker] = BacktestPosition(
+    pos = BacktestPosition(
         ticker=ticker,
         direction=direction,
         entry_price=entry_price,
@@ -155,6 +165,20 @@ def _open_position(
         entry_date=trade_date,
         hold_days_target=hold_days,
     )
+    if db_path is not None:
+        trade_id = db_open_trade(
+            ticker=ticker,
+            direction=direction,
+            entry_price=entry_price,
+            shares=float(shares),
+            hold_days_target=hold_days,
+            stop_price=stop_price,
+            trader_decision_id=trader_decision_id,
+            alpaca_order_id="",
+            db_path=db_path,
+        )
+        pos.trade_id = trade_id
+    positions[ticker] = pos
     return comm
 
 
@@ -167,6 +191,8 @@ def _close_position(
     portfolio: PortfolioState,
     trades_log: list[dict],
     commission: float,
+    *,
+    db_path: Path | None = None,
 ) -> float:
     """Close a position, update cash, log the trade. Return commission paid."""
     pos = positions.pop(ticker)
@@ -200,6 +226,9 @@ def _close_position(
         "exit_reason": exit_reason,
     })
 
+    if db_path is not None and pos.trade_id > 0:
+        db_close_trade(pos.trade_id, exit_price, exit_reason, db_path=db_path)
+
     log.info(
         "CLOSED %s %s: net $%.2f (%.2f%%) after %d days [%s]",
         pos.direction, ticker, net_pnl,
@@ -215,6 +244,8 @@ def _check_exits(
     portfolio: PortfolioState,
     trades_log: list[dict],
     commission: float,
+    *,
+    db_path: Path | None = None,
 ) -> float:
     """Check all positions for stop-loss or hold-days expiry. Return commission paid."""
     to_close: list[tuple[str, float, str]] = []
@@ -242,6 +273,7 @@ def _check_exits(
         comm = _close_position(
             ticker, exit_price, exit_reason, trade_date,
             positions, portfolio, trades_log, commission,
+            db_path=db_path,
         )
         total_comm += comm
 
@@ -389,6 +421,7 @@ def run_backtest(
     tickers_override: list[str] | None = None,
     start_override: str | None = None,
     end_override: str | None = None,
+    long_only: bool | None = None,
 ) -> dict:
     """Run a full backtest over a historical date range.
 
@@ -412,12 +445,18 @@ def run_backtest(
     commission = cfg["backtest"]["commission"]
     tickers = tickers_override if tickers_override is not None else cfg["universe"]["tickers"]
     start_date, end_date = get_date_range(split)
-    
+
     if start_override:
         start_date = start_override
     if end_override:
         end_date = end_override
-        
+
+    # Resolve DB path — None disables all DB writes (test mode / missing config)
+    _db_path_str = cfg.get("logging", {}).get("db_path")
+    _db_path: Path | None = Path(_db_path_str) if _db_path_str else None
+    if _db_path is not None:
+        db_init_db(_db_path)
+
     trading_days = generate_trading_days(start_date, end_date)
 
     if pipeline_fn is None:
@@ -441,13 +480,19 @@ def run_backtest(
     equity_curve: list[dict] = []
     trades_log: list[dict] = []
     total_commission = 0.0
+    realized_pnl_running = 0.0
     agents = None
 
     for day_idx, trade_date in enumerate(trading_days):
         # --- 1. Check exits on existing positions ---
+        trades_before = len(trades_log)
         total_commission += _check_exits(
             trade_date, positions, portfolio, trades_log, commission,
+            db_path=_db_path,
         )
+        # Accumulate realized P&L from trades closed this day
+        for t in trades_log[trades_before:]:
+            realized_pnl_running += t["net_pnl"]
 
         # --- 2. Revalue portfolio ---
         _revalue_portfolio(trade_date, positions, portfolio)
@@ -478,11 +523,12 @@ def run_backtest(
 
                 result = pipeline_fn(
                     ticker, trade_date, snapshot, regime, portfolio,
-                    open_pos_dicts, agents=agents,
+                    open_pos_dicts, agents=agents, long_only=long_only,
                 )
 
                 risk = result.get("risk", {})
                 decision = result.get("decision", {})
+                trader_decision_id = result.get("trader_decision_id")
 
                 if risk.get("approved") and decision.get("decision") in ("BUY", "SELL"):
                     entry_price = snapshot.get("ohlcv_today", {}).get("close")
@@ -498,6 +544,8 @@ def run_backtest(
                             positions=positions,
                             portfolio=portfolio,
                             commission=commission,
+                            trader_decision_id=trader_decision_id,
+                            db_path=_db_path,
                         )
                         log.info(
                             "OPENED %s %s: %d shares @ $%.2f",
@@ -508,9 +556,35 @@ def run_backtest(
             except Exception as exc:
                 log.debug("Skipping %s on %s: %s", ticker, trade_date, exc)
 
-        # --- 6. Record daily equity ---
+        # --- 6. Record daily equity and portfolio snapshot ---
         _revalue_portfolio(trade_date, positions, portfolio)
         equity_curve.append({"date": trade_date, "value": round(portfolio.total_value, 2)})
+
+        if _db_path is not None:
+            # Compute unrealized P&L for the snapshot
+            unrealized_pnl = 0.0
+            for pos in positions.values():
+                price = _get_close_price(pos.ticker, trade_date) or pos.entry_price
+                if pos.direction == "BUY":
+                    unrealized_pnl += (price - pos.entry_price) * pos.shares
+                else:
+                    unrealized_pnl += (pos.entry_price - price) * pos.shares
+            drawdown = (
+                (portfolio.total_value - portfolio.peak_value) / portfolio.peak_value
+                if portfolio.peak_value > 0 else 0.0
+            )
+            db_insert_snapshot(
+                total_value=portfolio.total_value,
+                cash=portfolio.cash,
+                invested=portfolio.invested,
+                drawdown_pct=drawdown,
+                open_positions=len(positions),
+                starting_capital=starting_capital,
+                realized_pnl=round(realized_pnl_running, 2),
+                unrealized_pnl=round(unrealized_pnl, 2),
+                commission_paid=round(total_commission, 2),
+                db_path=_db_path,
+            )
 
         if (day_idx + 1) % 50 == 0:
             log.info(
@@ -529,6 +603,7 @@ def run_backtest(
         total_commission += _close_position(
             ticker, price, "backtest_end", last_day,
             positions, portfolio, trades_log, commission,
+            db_path=_db_path,
         )
 
     _revalue_portfolio(last_day, positions, portfolio)
@@ -589,6 +664,14 @@ if __name__ == "__main__":
         help="Comma-separated ticker subset (e.g. AAPL,MSFT,NVDA)",
     )
     parser.add_argument(
+        "--capital", type=float, default=2000.0,
+        help="Starting portfolio capital in USD (default: 2000)",
+    )
+    parser.add_argument(
+        "--long-only", action=argparse.BooleanOptionalAction, default=None,
+        help="Override config risk.long_only (default: read from config, usually true)",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true",
         help="Estimate API cost without making any calls",
     )
@@ -621,22 +704,83 @@ if __name__ == "__main__":
         print("-----------------------------\n")
         sys.exit(0)
 
+    # --- Cache stats: count entries before run to measure hits on second run ---
+    _cache_before = 0
+    try:
+        from db.db import _connect as _db_connect
+        _c = _db_connect()
+        _cache_before = _c.execute("SELECT COUNT(*) FROM llm_response_cache").fetchone()[0]
+        _c.close()
+    except Exception:
+        pass
+
     results = run_backtest(
         split=args.split,
+        starting_capital=args.capital,
         use_cache=not args.no_cache,
         tickers_override=ticker_list,
         start_override=args.start,
         end_override=args.end,
+        long_only=args.long_only,
     )
-    print("\nBacktest completed successfully.")
+
+    _cache_after = 0
+    try:
+        _c = _db_connect()
+        _cache_after = _c.execute("SELECT COUNT(*) FROM llm_response_cache").fetchone()[0]
+        _c.close()
+    except Exception:
+        pass
+
     m = results["metrics"]
-    print("\n--- Backtest Results ---")
-    print(f"  Split:          {results['split']} ({results['start_date']} to {results['end_date']})")
-    print(f"  Days processed: {results['days_processed']}")
-    print(f"  Total return:   {m['total_return_pct']:.2f}%")
-    print(f"  Sharpe ratio:   {m['sharpe_ratio']:.2f}")
-    print(f"  Max drawdown:   {m['max_drawdown_pct']:.2f}%")
-    print(f"  Win rate:       {m['win_rate']:.1%}")
-    print(f"  Total trades:   {m['total_trades']}")
-    print(f"  Commission:     ${m['total_commission']:.2f}")
-    print("------------------------\n")
+    sc = results["starting_capital"]
+    ending = m["ending_value"]
+    gross_pnl = ending - sc
+    total_comm = m["total_commission"]
+    pnl_pct = (gross_pnl / sc * 100) if sc > 0 else 0.0
+    sign = "+" if gross_pnl >= 0 else ""
+
+    _new_writes = _cache_after - _cache_before
+    _cache_hits = "N/A (--no-cache)" if args.no_cache else (
+        f"before={_cache_before}, after={_cache_after}, "
+        f"new_writes={_new_writes}"
+        + (" (all hits, 0 new writes)" if _new_writes == 0 and _cache_before > 0 else "")
+    )
+
+    print(f"\n=== PORTFOLIO SUMMARY ===")
+    print(f"Split:               {results['split']} ({results['start_date']} to {results['end_date']})")
+    print(f"Long-only mode:      {'yes (config)' if args.long_only is None else ('yes' if args.long_only else 'NO (overridden)')}")
+    print(f"Days processed:      {results['days_processed']}")
+    print(f"Starting capital:    ${sc:>10,.2f}")
+    print(f"Ending value:        ${ending:>10,.2f}")
+    print(f"Total P&L:           {sign}${gross_pnl:,.2f} ({sign}{pnl_pct:.2f}%)")
+    print(f"Total commission:    ${total_comm:,.2f}")
+    print(f"Sharpe ratio:        {m['sharpe_ratio']:.2f}")
+    print(f"Max drawdown:        {m['max_drawdown_pct']:.2f}%")
+    print(f"Win rate:            {m['win_rate']:.1%}")
+    print(f"LLM cache:           {_cache_hits}")
+
+    trades = results.get("trades", [])
+    print(f"\n=== TRADE LOG ({len(trades)} trades) ===")
+    if trades:
+        print(f"{'DATE':<12} {'TICKER':<7} {'DIR':<5} {'SHARES':>6}  {'ENTRY':>8}  {'EXIT':>8}  {'P&L':>9}  REASON")
+        print("-" * 72)
+        for t in trades:
+            sign_t = "+" if t["net_pnl"] >= 0 else ""
+            print(
+                f"{t['exit_date']:<12} {t['ticker']:<7} {t['direction']:<5} "
+                f"{t['shares']:>6}  ${t['entry_price']:>7,.2f}  ${t['exit_price']:>7,.2f}  "
+                f"{sign_t}${t['net_pnl']:>8,.2f}  {t['exit_reason']}"
+            )
+    else:
+        print("  No trades executed.")
+
+    cfg_local = load_config()
+    risk_cfg = cfg_local["risk"]
+    conv_cfg = cfg_local["conviction_sizing"]
+    print(f"\n=== POSITION SIZING USED (capital=${sc:,.0f}) ===")
+    print(f"Per-trade max:   ${risk_cfg['max_position_pct'] * sc:>8,.2f}  ({risk_cfg['max_position_pct']*100:.0f}% of ${sc:,.0f})")
+    print(f"Conviction 8+:   ${conv_cfg['high_pct'] * sc:>8,.2f}  ({conv_cfg['high_pct']*100:.0f}%)")
+    print(f"Conviction 6-7:  ${conv_cfg['medium_pct'] * sc:>8,.2f}  ({conv_cfg['medium_pct']*100:.0f}%)")
+    print(f"Conviction <=5:  ${conv_cfg['low_pct'] * sc:>8,.2f}  ({conv_cfg['low_pct']*100:.0f}%)")
+    print()

@@ -24,6 +24,7 @@ from db.db import (
     expire_stale_pending_trades,
     get_cost_summary,
     get_latest_health_check,
+    get_latest_snapshot,
     get_open_positions,
     get_parse_failure_rate,
     get_pending_trades,
@@ -504,3 +505,34 @@ def test_get_parse_failure_rate_above_threshold(tmp_db):
     assert rate["failed_calls"] == 3
     assert rate["failure_rate_pct"] == 3.0
     assert rate["is_reliable"] is False
+
+
+# ---------------------------------------------------------------------------
+# get_latest_snapshot — fresh deploy scenario
+# ---------------------------------------------------------------------------
+
+
+def test_get_latest_snapshot_empty_table(tmp_db):
+    """Fresh deploy: no snapshots → returns None."""
+    result = get_latest_snapshot(db_path=tmp_db)
+    assert result is None
+
+
+def test_get_latest_snapshot_returns_most_recent(tmp_db):
+    """Multiple snapshots → returns the latest one (highest id)."""
+    insert_portfolio_snapshot(
+        total_value=9000.0, cash=7000.0, invested=2000.0,
+        drawdown_pct=2.0, open_positions=1,
+        unrealized_pnl=-100.0, db_path=tmp_db,
+    )
+    insert_portfolio_snapshot(
+        total_value=11000.0, cash=6000.0, invested=5000.0,
+        drawdown_pct=0.3, open_positions=4,
+        unrealized_pnl=500.0, db_path=tmp_db,
+    )
+    snap = get_latest_snapshot(db_path=tmp_db)
+    assert snap is not None
+    assert snap["total_value_usd"] == 11000.0
+    assert snap["cash_usd"] == 6000.0
+    assert snap["unrealized_pnl"] == 500.0
+    assert snap["open_positions"] == 4

@@ -57,7 +57,7 @@ def compute_market_regime(trade_date: str) -> str:
     """Determine market regime from SPY SMA200 and VIX level.
 
     BULL:    SPY > SMA200 AND VIX < 20
-    BEAR:    SPY < SMA200 AND VIX > 30
+    BEAR:    SPY < SMA200 AND VIX > 20
     NEUTRAL: everything else (or insufficient data)
     """
     spy_close = _get_latest_close("SPY", trade_date)
@@ -71,7 +71,7 @@ def compute_market_regime(trade_date: str) -> str:
 
     if spy_close > spy_sma200 and vix_close is not None and vix_close < 20:
         return "BULL"
-    if spy_close < spy_sma200 and vix_close is not None and vix_close > 30:
+    if spy_close < spy_sma200 and vix_close is not None and vix_close > 20:
         return "BEAR"
 
     return "NEUTRAL"
@@ -113,6 +113,7 @@ def process_single_ticker(
     open_positions: list[dict],
     *,
     agents: dict | None = None,
+    long_only: bool | None = None,
 ) -> dict:
     """Run the full agent chain for one ticker.
 
@@ -141,6 +142,7 @@ def process_single_ticker(
 
     fund_output = agents["fundamentals"].analyze(
         ticker, trade_date,
+        ohlcv_df=ohlcv_df,
         market_regime=regime,
     )
 
@@ -154,6 +156,30 @@ def process_single_ticker(
     _log_analyst_signal(news_output, cfg)
     _log_analyst_signal(tech_output, cfg)
     _log_analyst_signal(fund_output, cfg)
+
+    # --- Neutral signal gate -------------------------------------------------
+
+    gate_enabled = cfg.get("pipeline", {}).get("neutral_signal_gate", False)
+    all_neutral = (
+        news_output.signal == 0
+        and tech_output.signal == 0
+        and fund_output.signal == 0
+    )
+    if gate_enabled and all_neutral:
+        log.info(
+            "Neutral gate: all 3 analysts returned signal=0 for %s — skipping researchers/trader",
+            ticker,
+        )
+        result["decision"] = {
+            "decision": "HOLD", "confidence": 0.0,
+            "primary_reason": "All analyst signals neutral",
+            "hold_days": 0, "reasoning": "Neutral signal gate activated",
+            "ticker": ticker, "trade_date": trade_date,
+        }
+        result["risk"] = {"approved": False, "reason": "Neutral signal gate"}
+        result["skipped_reason"] = "neutral_gate"
+        result["trader_decision_id"] = None
+        return result
 
     # --- Stage 2: Researchers ------------------------------------------------
 
@@ -191,6 +217,7 @@ def process_single_ticker(
     trader_decision_id = _log_trader_decision(
         trader_output, regime, bull_output.conviction, bear_output.conviction, cfg,
     )
+    result["trader_decision_id"] = trader_decision_id
 
     # --- Stage 4: Risk check -------------------------------------------------
 
@@ -212,6 +239,8 @@ def process_single_ticker(
         open_positions=open_positions,
         entry_price=entry_price,
         conviction=winning_conviction,
+        long_only=long_only,
+        trade_date=trade_date,
     )
 
     result["risk"] = asdict(risk_result)

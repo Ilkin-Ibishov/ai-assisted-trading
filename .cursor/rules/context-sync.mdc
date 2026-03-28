@@ -12,20 +12,19 @@ alwaysApply: true
 2. Update affected context files to match the new reality
 3. If a new subsystem was added that has no context file, create one
 
-## Context file inventory (10 modules + test specs)
+## Context file inventory (9 modules + test specs)
 
 | File | Covers |
 |------|--------|
 | `context/agents.md` | Agent data contracts, model assignment, indicators, prompt patterns |
-| `context/config_system.md` | Full config.yaml schema, loader patterns, model selection |
+| `context/config_system.md` | Config.yaml schema, loader patterns, model selection |
 | `context/dashboard_execution.md` | FastAPI routes, broker abstraction, executor, scheduler |
 | `context/data_pipeline.md` | OHLCV/news fetching, snapshots, lookahead safety, caching |
-| `context/logging_db.md` | SQLite schema (11 tables), db.py functions (21), JSON log format |
-| `context/risk_manager.md` | Position sizing, trade approval, stop-loss, kill switch |
-| `context/llm_providers.md` | Provider factory, import isolation, model selection flags |
-| `context/llm_cache.md` | Cache key, flags, cost estimates, neutral signal gate |
-| `context/known_limitations.md` | Survivorship bias, fundamentals lookahead, model inconsistency |
-| `context/evaluation.md` | Evaluation harnesses (baseline vs LLM, trader vs returns) |
+| `context/logging_db.md` | SQLite schema (11 tables), db.py functions (28), JSON log format |
+| `context/risk_manager.md` | Position sizing, trade approval, stop-loss, kill switch, market regime |
+| `context/llm_providers.md` | Provider factory, import isolation, model selection |
+| `context/llm_cache.md` | Cache key, flags, cost estimates |
+| `context/evaluation.md` | Evaluation harnesses, backtest reporting caveats |
 | `context/tests/` | 9 test specification files (update when test structure changes) |
 
 ## What triggers a context update
@@ -38,7 +37,7 @@ alwaysApply: true
 - New risk rule → update `risk_manager.md`
 - New LLM provider or model → update `llm_providers.md`
 - Cache logic change → update `llm_cache.md`
-- New known limitation discovered → update `known_limitations.md`
+- New known limitation discovered → add to `TECHNICAL_DEBT.md`
 - New evaluation harness or change in evaluation logic → update `evaluation.md`
 
 ## Rules

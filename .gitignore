@@ -1,9 +1,35 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+
+# Database (runtime artifact)
+db/trading.db
+
+# Data (fetched at runtime — cached OHLCV, news, fundamentals)
+data/ohlcv/
+data/news/
+data/fundamentals/
+
+# Logs
+/logs
+
+# Temp files
 /failed_responses.txt
 /failed_responses_final.txt
 /failed_responses_new.txt
-/logs
 /tmp_check_rate.py
 /tmp_failed_query.py
 /tmp_failed_query_new.py
 /tmp_query.py
+
+# IDE
+.vscode/
+
+# Docs (generated locally)
 /WALKTHROUGH.md

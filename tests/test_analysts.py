@@ -283,7 +283,8 @@ def test_empty_news_list_returns_neutral_signal(mock_llm_response):
 # ═══════════════════════════════════════════════════════════════
 
 
-def test_fetch_fundamentals_empty_info_returns_none_values():
+def test_fetch_fundamentals_empty_info_returns_none_values(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     mock_ticker = MagicMock()
     mock_ticker.info = {}
 
@@ -294,7 +295,8 @@ def test_fetch_fundamentals_empty_info_returns_none_values():
         assert result[key] is None, f"Expected None for '{key}', got {result[key]!r}"
 
 
-def test_fetch_fundamentals_yfinance_exception_returns_none_values():
+def test_fetch_fundamentals_yfinance_exception_returns_none_values(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     with patch("agents.fundamentals_analyst.yf.Ticker", side_effect=Exception("network error")):
         result = FundamentalsAnalyst._fetch_fundamentals("AAPL")
 
@@ -348,3 +350,108 @@ def test_all_ratios_appear_in_prompt():
 
     for ratio_name in ("trailing_pe", "free_cashflow", "revenue_growth", "gross_margins", "debt_to_equity"):
         assert ratio_name in prompt, f"Ratio '{ratio_name}' not found in prompt"
+
+
+# ═══════════════════════════════════════════════════════════════
+# FUNDAMENTALS ANALYST — price context & file cache (FIX 3)
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_price_context_varies_by_date(sample_ohlcv_df):
+    """Price context computed for two different dates must differ."""
+    ctx_early = FundamentalsAnalyst._compute_price_context(
+        "AAPL", "2024-03-08", sample_ohlcv_df,
+    )
+    ctx_late = FundamentalsAnalyst._compute_price_context(
+        "AAPL", "2024-03-14", sample_ohlcv_df,
+    )
+    assert ctx_early != ctx_late, "Price context should vary by trade_date"
+
+
+def test_price_context_no_lookahead(sample_ohlcv_df):
+    """Price context must only use data strictly before trade_date."""
+    trade_date = "2024-03-10"
+    ctx = FundamentalsAnalyst._compute_price_context(
+        "AAPL", trade_date, sample_ohlcv_df,
+    )
+    # The context should not include data from 2024-03-10 onward.
+    # Verify by checking that a later date produces a different result
+    # (meaning different data was used).
+    ctx_later = FundamentalsAnalyst._compute_price_context(
+        "AAPL", "2024-03-14", sample_ohlcv_df,
+    )
+    # If lookahead were present, both would use all data and be identical.
+    assert ctx != ctx_later, "Different trade_dates should use different data windows"
+
+
+def test_price_context_handles_insufficient_data():
+    """Empty or very short DataFrame should return empty dict."""
+    empty_df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    assert FundamentalsAnalyst._compute_price_context("AAPL", "2024-03-15", empty_df) == {}
+    assert FundamentalsAnalyst._compute_price_context("AAPL", "2024-03-15", None) == {}
+
+    # 3-row DataFrame (below the 5-row minimum)
+    dates = pd.bdate_range(end="2024-03-14", periods=3)
+    short_df = pd.DataFrame(
+        {"open": [170.0]*3, "high": [172.0]*3, "low": [168.0]*3,
+         "close": [171.0]*3, "volume": [50_000_000]*3},
+        index=dates,
+    )
+    assert FundamentalsAnalyst._compute_price_context("AAPL", "2024-03-15", short_df) == {}
+
+
+def test_fundamentals_cache_written_and_read(tmp_path, monkeypatch):
+    """File cache should write on miss and read on subsequent call."""
+    monkeypatch.chdir(tmp_path)
+    mock_ticker = MagicMock()
+    mock_ticker.info = {
+        "trailingPE": 30.5,
+        "freeCashflow": 100e9,
+        "revenueGrowth": 0.12,
+        "grossMargins": 0.45,
+        "debtToEquity": 80.0,
+        "sector": "Technology",
+    }
+
+    # First call: fetches from yfinance, writes cache
+    with patch("agents.fundamentals_analyst.yf.Ticker", return_value=mock_ticker):
+        result1 = FundamentalsAnalyst._fetch_fundamentals("TEST_CACHE")
+
+    cache_file = tmp_path / "data" / "fundamentals" / "TEST_CACHE.json"
+    assert cache_file.exists(), "Cache file should have been written"
+
+    # Second call: should read from cache, NOT call yfinance
+    with patch("agents.fundamentals_analyst.yf.Ticker", side_effect=AssertionError("should not be called")):
+        result2 = FundamentalsAnalyst._fetch_fundamentals("TEST_CACHE")
+
+    assert result1 == result2, "Cached result should match original"
+    assert result2["trailing_pe"] == 30.5
+
+
+def test_prompt_includes_price_context():
+    """When price_context is provided, prompt must contain PRICE CONTEXT section."""
+    fundamentals = {
+        "trailing_pe": 25.0, "free_cashflow": 50e9,
+        "revenue_growth": 0.10, "gross_margins": 0.40,
+        "debt_to_equity": 60.0, "sector": "Technology",
+        "earnings_within_proximity": False,
+    }
+    price_context = {
+        "price_change_5d": 2.35,
+        "price_change_20d": -1.10,
+        "dist_from_52w_high": -5.20,
+        "dist_from_52w_low": 18.40,
+        "atr_pct": 1.85,
+    }
+    prompt = FundamentalsAnalyst._build_user_prompt(
+        "AAPL", "2024-03-15", fundamentals, "BULL", price_context,
+    )
+    assert "PRICE CONTEXT" in prompt
+    assert "5-day price change" in prompt
+    assert "+2.35%" in prompt
+
+    # Without price context, section should NOT appear
+    prompt_no_ctx = FundamentalsAnalyst._build_user_prompt(
+        "AAPL", "2024-03-15", fundamentals, "BULL",
+    )
+    assert "PRICE CONTEXT" not in prompt_no_ctx

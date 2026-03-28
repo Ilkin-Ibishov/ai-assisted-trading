@@ -94,11 +94,31 @@ class Trader(AnalystAgent):
             )
             decision = "HOLD"
 
+        min_delta = self._cfg.get("risk", {}).get("min_conviction_delta", 2)
+        conviction_delta = abs(bull_conv - bear_conv)
+        if conviction_delta < min_delta and decision != "HOLD":
+            log.info(
+                "Conviction delta %d < %d (bull=%d, bear=%d) — overriding %s to HOLD [%s %s]",
+                conviction_delta, min_delta, bull_conv, bear_conv, decision,
+                ticker, trade_date,
+            )
+            decision = "HOLD"
+
+        hold_days = int(parsed.get("hold_days", 5))
+        if hold_days < 3:
+            log.warning(
+                "Trader returned hold_days=%d for %s — clamping to 3",
+                hold_days, ticker,
+            )
+            hold_days = 3
+        if hold_days > 10:
+            hold_days = 10
+
         return TraderDecision(
             decision=decision,
             confidence=confidence,
             primary_reason=parsed.get("primary_reason", ""),
-            hold_days=self._clamp_hold_days(parsed.get("hold_days", 5)),
+            hold_days=hold_days,
             reasoning=parsed.get("reasoning", response.raw_text),
             ticker=ticker,
             trade_date=trade_date,

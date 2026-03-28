@@ -22,18 +22,62 @@
 
 ### FastAPI routes (dashboard/main.py)
 ```python
-GET  /api/universe          # today's signals for all 20 tickers
-GET  /api/ticker/{ticker}   # full detail for one ticker
-GET  /api/pending           # trades awaiting approval
-POST /api/approve/{trade_id}  # approve a pending trade → execute
-POST /api/reject/{trade_id}   # reject with optional reason
-GET  /api/positions         # open positions
-GET  /api/history           # trade history
-GET  /api/health            # system health + kill switch status
-GET  /api/costs             # API spend summary (today, week)
+# Liveness / deployment
+GET  /health                   # lightweight 200 OK probe (Railway healthcheck)
+
+# Data & signals
+GET  /api/universe             # today's signals for all 20 tickers
+GET  /api/ticker/{ticker}      # full detail for one ticker
+GET  /api/portfolio            # latest portfolio snapshot (get_latest_snapshot)
+
+# Trade lifecycle
+GET  /api/pending              # trades awaiting approval
+POST /api/approve/{trade_id}   # approve a pending trade → execute
+POST /api/reject/{trade_id}    # reject with optional reason
+GET  /api/positions            # open positions
+GET  /api/history              # trade history
+
+# Operations
+GET  /api/health               # system health + kill switch status
+GET  /api/costs                # API spend summary (today, week)
+GET  /api/scheduler/status     # {"alive": bool, "jobs": [...]}
+GET  /api/logs                 # tail-read daily JSON log (params: date, lines)
 POST /api/health/reset-kill-switch  # requires {confirmed: true} body
-GET  /                      # serves static/index.html
+POST /api/telegram/test        # send test alert via Telegram bot
+
+# Backtest (async via BackgroundTasks)
+POST /api/backtest/run         # start backtest (mutex — 409 if already running)
+GET  /api/backtest/status      # {"running": bool, "result": dict|null, "error": str|null}
+
+# Frontend
+GET  /                         # serves static/index.html
 ```
+
+### BacktestRequest (Pydantic model)
+```python
+class BacktestRequest(BaseModel):
+    split: str = "validate"
+    starting_capital: float = 2000.0
+    tickers: list[str] | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    long_only: bool | None = None
+```
+
+### Backtest mutex
+`_backtest_status = {"running": False, "result": None, "error": None}` — module-level dict.
+`POST /api/backtest/run` returns 409 if `running` is True. Background task sets result/error on completion.
+
+### Startup event
+```python
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+    if os.environ.get("DISABLE_SCHEDULER") != "1":
+        _scheduler_thread = start_scheduler_thread()
+```
+- `DISABLE_SCHEDULER=1` env var prevents scheduler from launching (used in tests).
+- `init_db()` ensures DB exists before any request.
 
 ### Frontend (dashboard/static/index.html)
 - Single HTML file, Tailwind CSS via CDN, Chart.js via CDN
@@ -42,6 +86,10 @@ GET  /                      # serves static/index.html
 - Kill switch: full-width red banner when active
 - Auto-refresh: Universe and Positions every 60s
 - Pending trades: live expiry countdown, double-click prevention
+- Portfolio summary: 4-card row (Total Value, Cash, Unrealized P&L, Drawdown) in Positions view
+- Scheduler status panel in Health view (alive indicator + job list)
+- Backtest panel: form (split, capital, tickers), polls status every 5s, shows 8 metric cards
+- Log viewer: date picker, line count selector, auto-refresh every 10s, parsed JSON display
 
 ---
 
@@ -100,6 +148,11 @@ get_current_prices(tickers) -> dict[str, float]
 
 ## Scheduler (scheduler/scheduler.py)
 
+### Thread wrapper (`start_scheduler_thread()`)
+Launches `start_scheduler()` in a daemon thread named `"trading-scheduler"`.
+Crash wrapper catches exceptions, sends Telegram alert, then re-raises.
+Called from FastAPI startup event (unless `DISABLE_SCHEDULER=1`).
+
 ### Three jobs
 1. **Health check** — 09:15 ET daily. Probes Claude API, Alpaca broker,
    yfinance, data freshness. Writes to `system_health` table.
@@ -120,3 +173,15 @@ schedule.every().day.at("09:20", tz).do(morning_run)
 schedule.every(5).minutes.do(stop_loss_monitor)
 ```
 Loop sleeps 30s between `run_pending()` calls.
+
+### Telegram alerts (utils/telegram_bot.py)
+The scheduler sends alerts for key events via Telegram when `telegram.enabled: true` in config:
+- Kill switch activation (morning_run abort)
+- Trade opened/closed (auto_trade or stop_loss_monitor)
+- Morning run start/completion
+- Health check failures
+- Daily P&L summary
+- Parse failure rate > 2%
+
+Configure via `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`.
+Dashboard has `POST /api/telegram/test` endpoint and "Test Telegram" button.

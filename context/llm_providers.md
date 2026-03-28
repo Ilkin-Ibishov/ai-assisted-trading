@@ -86,29 +86,9 @@ def _get_model(self, role: str) -> str:
     return cfg["models"][role]                 # claude-haiku/sonnet
 ```
 
-### Two independent flags
-| Flag | Controls | Default | Set by |
-|------|----------|---------|--------|
-| `_backtest_mode` | Model selection | `False` | backtester only |
-| `_use_cache` | Cache lookup/store | `False` | backtester only |
-
-The scheduler and orchestrator NEVER set these flags.
-Live trading always uses Claude with no cache.
-
----
-
-## Gemini Model Map (gemini_llm.py)
-
-```python
-GEMINI_MODEL_MAP = {
-    "gemini-1.5-flash": "gemini-1.5-flash",
-    "gemini-1.5-pro":   "gemini-1.5-pro",
-    "gemini-2.0-flash": "gemini-2.0-flash",
-    "gemini-2.5-flash": "gemini-2.5-flash",
-    "gemini-2.5-pro": "gemini-2.5-pro",
-}
-```
-Unknown models are passed through with a WARNING log.
+### Backtest flags
+See `context/llm_cache.md` "Two Independent Flags" for `_backtest_mode` and `_use_cache`.
+Live trading always uses Claude with no cache. Unknown Gemini models passed through with WARNING.
 
 ---
 
@@ -123,7 +103,5 @@ Unknown models are passed through with a WARNING log.
 ---
 
 ## Known Limitation
-
 Gemini and Claude make systematically different decisions on the same inputs.
 Backtest results using Gemini do NOT predict live performance using Claude.
-See context/known_limitations.md for full details.

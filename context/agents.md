@@ -27,6 +27,7 @@ class AnalystOutput:
     agent:      str    # "news" | "technical" | "fundamentals"
     ticker:     str
     trade_date: str    # YYYY-MM-DD string
+    agent_call_id: int | None = None  # FK to agent_calls.id
 ```
 
 ## ResearcherOutput — bull and bear researchers
@@ -42,6 +43,7 @@ class ResearcherOutput:
     suggested_hold_days: int  # 3-10
     ticker:            str
     trade_date:        str
+    agent_call_id: int | None = None  # FK to agent_calls.id
 ```
 
 ## TraderDecision — trader agent output
@@ -55,6 +57,7 @@ class TraderDecision:
     reasoning:      str    # full deliberation — never truncate
     ticker:         str
     trade_date:     str
+    agent_call_id: int | None = None  # FK to agent_calls.id
 ```
 
 ## Base Agent Pattern (agents/base.py)
@@ -91,30 +94,12 @@ Cache hits also log at `cost_usd=0.0` with `from_cache=True` marker.
 - -1: Mild negative (downgrade, minor miss)
 - -2: Major negative (fraud, miss >10%, regulatory action, CEO departure)
 
-## Technical Analyst — Indicators (14 TA-Lib + 7 scalar fields = 21 keys)
-
-Library: `talib` (lazy import inside `_compute_indicators()` only).
-Minimum 30 rows required; returns all "N/A" if fewer. No pandas objects in output.
-
-| # | Key | TA-Lib call | Return type |
-|---|-----|-------------|-------------|
-| 1 | `rsi` | `talib.RSI(close, 14)` | float (0-100) |
-| 2 | `rsi_slope` | `rsi[-1] - rsi[-4]` | float |
-| 3 | `ema9` | `talib.EMA(close, 9)` | float |
-| 4 | `ema21` | `talib.EMA(close, 21)` | float |
-| 5 | `ema_relation` | ema9 vs ema21 crossover | `bullish_cross` / `bearish_cross` / `above` / `below` |
-| 6 | `ema_distance_pct` | `(ema9-ema21)/ema21*100` | float |
-| 7 | `sma50` | `talib.SMA(close, 50)` | float |
-| 8 | `sma200` | `talib.SMA(close, 200)` | float |
-| 9 | `golden_cross` | `sma50 > sma200` | bool |
-| 10 | `atr_pct` | `talib.ATR(h,l,c,14)/close*100` | float |
-| 11 | `bb_pct` | `talib.BBANDS(close,20,2,2)` → %B | float |
-| 12 | `volume_ratio` | `vol / talib.SMA(vol, 20)` | float |
-| 13 | `volume_state` | derived from volume_ratio | `surge` (>2) / `high` (>1.5) / `normal` / `low` (<0.5) |
-| 14 | `regime` | price vs SMA50 trend | `trend_up` / `trend_down` / `range_bound` |
-
-Scalar fields: `close`, `prev_close`, `price_change_1d`, `price_change_5d`,
-`high_20d`, `low_20d`, `data_points` (21 keys total).
+## Technical Analyst — 21 Indicator Keys
+14 TA-Lib + 7 scalar. Library: `talib` (lazy import). Min 30 rows; returns "N/A" if fewer. No pandas objects in output.
+- **Trend:** rsi, rsi_slope, ema9, ema21, ema_relation, ema_distance_pct, sma50, sma200, golden_cross, regime
+- **Volatility:** atr_pct, bb_pct
+- **Volume:** volume_ratio, volume_state (surge/high/normal/low)
+- **Price:** close, prev_close, price_change_1d, price_change_5d, high_20d, low_20d, data_points
 
 ### Baseline Signal (`_compute_baseline()`)
 Deterministic Python rule-based signal passed to LLM as reference anchor:
@@ -134,7 +119,7 @@ info = yf.Ticker(ticker).info
 Flag earnings within 14 days → include in output as `earnings_risk: true`.
 
 **KNOWN LIMITATION:** yfinance.info returns current ratios, not historical.
-Backtest fundamentals signals are unreliable (see context/known_limitations.md).
+Backtest fundamentals signals are unreliable (see TECHNICAL_DEBT.md [H-02]).
 
 ## Researcher Prompt — 6-Step CoT (required, in order)
 1. News catalyst strength and durability
@@ -144,12 +129,8 @@ Backtest fundamentals signals are unreliable (see context/known_limitations.md).
 5. Opposing thesis rebuttal
 6. Final thesis + conviction 1-10
 
-## Market Regime (computed before trader agent)
-```python
-# BULL: SPY price > SMA200 AND VIX < 20
-# BEAR: SPY price < SMA200 AND VIX > 30
-# NEUTRAL: everything else
-```
+## Market Regime
+See `context/risk_manager.md` for definition (BULL/BEAR/NEUTRAL).
 Pass regime string as context into every agent and researcher prompt.
 
 ## Token Efficiency Rules
@@ -159,6 +140,23 @@ Pass regime string as context into every agent and researcher prompt.
 - Analyst prompts use haiku — keep system prompt under 400 words
 - Researcher/trader prompts use sonnet — can be richer but stay focused
 
-## Neutral Signal Gate
-If all 3 analyst signals are 0 (neutral), skip bull/bear researchers and
-trader entirely — return HOLD directly. Saves ~60% of calls on low-signal days.
+## Conviction Delta Gate (trader.py)
+After the LLM returns a decision, the trader agent enforces:
+1. **Confidence threshold**: confidence < 0.50 → HOLD
+2. **Both convictions low**: bull ≤ 4 AND bear ≤ 4 → HOLD
+3. **Conviction delta**: `abs(bull - bear) < min_conviction_delta` (config, default 2) → HOLD
+This prevents BUY/SELL when researchers are in near-agreement (tied debates).
+
+## Neutral Signal Gate (orchestrator.py)
+If all 3 analyst signals are 0 (neutral) and `pipeline.neutral_signal_gate: true`
+in config, skip bull/bear researchers and trader entirely — return HOLD directly.
+Saves ~60% of LLM calls on low-signal days. Gate can be disabled in config.
+
+## Fundamentals Price Context (fundamentals_analyst.py)
+The fundamentals analyst enriches its prompt with day-varying price metrics:
+- 5-day and 20-day price change %
+- Distance from 52-week high/low %
+- ATR14 as % of price
+All data strictly before `trade_date` (no lookahead). Fetched fundamentals
+(yfinance ratios) are cached per-ticker at `{DATA_DIR}/fundamentals/{ticker}.json`
+(default `data/fundamentals/`; overridden by `DATA_DIR` env var).

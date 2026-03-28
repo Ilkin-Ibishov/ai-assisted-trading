@@ -30,12 +30,15 @@ from db.db import (
     expire_stale_pending_trades,
     get_latest_health_check,
     get_open_positions,
+    get_parse_failure_rate,
+    get_trade_history,
     init_db,
     insert_health_check,
 )
 from execution.executor import execute_auto_trade, get_current_prices
 from pipeline.orchestrator import run_daily_pipeline
 from risk.risk_manager import check_stop_losses
+from utils.telegram_bot import send_alert
 
 log = logging.getLogger(__name__)
 
@@ -193,14 +196,27 @@ def morning_run() -> None:
 
     if not health["claude_api_ok"]:
         log.error("ABORT: Claude API is down — skipping morning run")
+        send_alert(
+            f"Morning run ABORTED — {trade_date}\nClaude API is down.",
+            level="ERROR",
+        )
         return
 
     if not health["alpaca_api_ok"]:
         log.error("ABORT: Alpaca API is down — skipping morning run")
+        send_alert(
+            f"Morning run ABORTED — {trade_date}\nAlpaca API is down.",
+            level="ERROR",
+        )
         return
 
     if health["kill_switch_on"]:
         log.error("ABORT: Kill switch is active — skipping morning run")
+        send_alert(
+            f"Morning run ABORTED — {trade_date}\n"
+            f"Kill switch is active. Manual reset required.",
+            level="CRITICAL",
+        )
         return
 
     if not health["yfinance_ok"]:
@@ -222,6 +238,15 @@ def morning_run() -> None:
     try:
         result = run_daily_pipeline(trade_date)
         log.info("Morning run complete: %s", result.get("summary", "no summary"))
+        ticker_results = result.get("results", {})
+        buys  = sum(1 for r in ticker_results.values() if r.get("decision") == "BUY")
+        sells = sum(1 for r in ticker_results.values() if r.get("decision") == "SELL")
+        holds = sum(1 for r in ticker_results.values() if r.get("decision") == "HOLD")
+        send_alert(
+            f"Morning run complete — {trade_date}\n"
+            f"BUY: {buys}  SELL: {sells}  HOLD: {holds}",
+            level="INFO",
+        )
     except Exception as exc:
         log.error("Morning run failed: %s", exc)
 
@@ -275,20 +300,64 @@ def stop_loss_monitor() -> None:
             trader_decision_id=0,
         )
         if result.success:
+            exit_price = result.filled_price or current_price
             close_trade(
                 trade_id,
-                exit_price=result.filled_price or current_price,
+                exit_price=exit_price,
                 exit_reason="stop_loss",
             )
             log.warning(
                 "STOP-LOSS EXIT executed: %s at $%.2f",
-                ticker, result.filled_price or current_price,
+                ticker, exit_price,
+            )
+            send_alert(
+                f"STOP-LOSS EXIT — {ticker}\nSold at ${exit_price:.2f}",
+                level="LOSS",
             )
         else:
             log.error(
                 "STOP-LOSS ORDER FAILED for %s: %s — position still open",
                 ticker, result.error,
             )
+            send_alert(
+                f"STOP-LOSS FAILED — {ticker}\n"
+                f"Error: {result.error}\n"
+                f"Position still open — manual action required.",
+                level="ERROR",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Daily summary
+# ---------------------------------------------------------------------------
+
+
+def daily_summary() -> None:
+    """Send end-of-day P&L summary via Telegram at 16:15 ET."""
+    today = datetime.now(ET).strftime("%Y-%m-%d")
+    try:
+        positions   = get_open_positions()
+        history     = get_trade_history(ticker=None, limit=50)
+        closed_today = [
+            t for t in history
+            if str(t.get("closed_at", "")).startswith(today)
+        ]
+        fail_stats  = get_parse_failure_rate()
+        fail_rate   = fail_stats.get("failure_rate_pct", 0.0)
+        pnl = sum(
+            (t.get("exit_price", 0) - t.get("entry_price", 0)) * t.get("shares", 0)
+            for t in closed_today
+        )
+        send_alert(
+            f"DAILY SUMMARY — {today}\n"
+            f"Trades closed: {len(closed_today)}\n"
+            f"Realized P&L: ${pnl:+.2f}\n"
+            f"Open positions: {len(positions)}\n"
+            f"Parse failures: {fail_rate:.1f}%",
+            level="INFO",
+        )
+    except Exception as exc:
+        log.warning("daily_summary failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -306,15 +375,45 @@ def start_scheduler() -> None:
     schedule.every().day.at(health_time, tz=tz_name).do(run_health_check)
     schedule.every().day.at(run_time, tz=tz_name).do(morning_run)
     schedule.every(5).minutes.do(stop_loss_monitor)
+    schedule.every().day.at("16:15", tz=tz_name).do(daily_summary)
 
     log.info(
-        "Scheduler started: health@%s ET, pipeline@%s ET, stop-loss every 5min",
+        "Scheduler started: health@%s ET, pipeline@%s ET, stop-loss every 5min, summary@16:15 ET",
         health_time, run_time,
     )
 
     while True:
         schedule.run_pending()
         time.sleep(30)
+
+
+# ---------------------------------------------------------------------------
+# Thread wrapper (for running inside FastAPI process)
+# ---------------------------------------------------------------------------
+
+def start_scheduler_thread() -> "threading.Thread":
+    """Launch ``start_scheduler()`` in a daemon thread with crash recovery.
+
+    If the scheduler raises an unhandled exception the wrapper sends a
+    Telegram alert and re-raises so the thread terminates visibly.
+    """
+    import threading
+
+    def _run() -> None:
+        try:
+            start_scheduler()
+        except Exception as exc:
+            log.critical("Scheduler thread crashed: %s", exc, exc_info=True)
+            try:
+                send_alert(f"SCHEDULER CRASH: {exc}")
+            except Exception:
+                pass
+            raise
+
+    t = threading.Thread(target=_run, daemon=True, name="trading-scheduler")
+    t.start()
+    log.info("Scheduler daemon thread started (tid=%s)", t.ident)
+    return t
 
 
 # ---------------------------------------------------------------------------

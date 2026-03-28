@@ -32,7 +32,7 @@ backtest_models:
   trader:     gemini-2.5-flash
 
 prompts:
-  news_analyst:         news_analyst_v1
+  news_analyst:         news_analyst_v2
   technical_analyst:    technical_analyst_v2
   fundamentals_analyst: fundamentals_analyst_v1
   bull_researcher:      bull_researcher_v1
@@ -47,6 +47,12 @@ risk:
   earnings_proximity_days: 14
   earnings_size_reduction: 0.50
   min_conviction_to_trade: 5
+  min_conviction_delta:    2
+  long_only:               true
+  atr_stop_multiplier:     2.5
+  atr_stop_min_pct:        0.03
+  atr_stop_max_pct:        0.10
+  atr_stop_enabled:        true
 
 conviction_sizing:
   high_threshold:   8
@@ -56,11 +62,20 @@ conviction_sizing:
   low_pct:          0.01
 
 data:
+  news_provider:            "finnhub"  # "finnhub" | "tiingo" | "yfinance"
   news_articles_per_ticker: 10
   news_fallback_hours:      48
   ohlcv_short_window:       5
   ohlcv_long_window:        20
   max_article_words:        500
+  news_filters:
+    relevance_enabled:        true
+    empty_summary_min_words:  10
+    dedup_enabled:            true
+    dedup_threshold:          0.6
+
+pipeline:
+  neutral_signal_gate: true
 
 backtest:
   train_start:    "2018-01-01"
@@ -90,6 +105,17 @@ alerts:
   max_daily_api_cost_usd: 5.00
   low_win_rate_threshold: 0.48
   low_win_rate_window:    20
+
+telegram:
+  enabled: true
+  alerts:
+    kill_switch:    true
+    trade_opened:   true
+    trade_closed:   true
+    parse_failures: true   # if rate > 2%
+    morning_run:    true   # start + completion
+    health_check:   true   # failures only
+    daily_summary:  true   # end of day P&L
 
 execution:
   broker: alpaca              # alpaca (paper) | ibkr (live)

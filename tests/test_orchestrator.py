@@ -307,3 +307,102 @@ def test_analyst_parallelism_produces_all_three_outputs():
             assert 0.0 <= analysts[key]["confidence"] <= 1.0
     finally:
         _stop_patches(patchers)
+
+
+# ═══════════════════════════════════════════════════════════════
+# Neutral signal gate (FIX 4)
+# ═══════════════════════════════════════════════════════════════
+
+
+def _make_neutral_agents(**trader_kwargs):
+    """Create mock agents where all 3 analysts return signal=0."""
+    return {
+        "news": _MockAnalyst("news", signal=0, confidence=0.3),
+        "technical": _MockAnalyst("technical", signal=0, confidence=0.4),
+        "fundamentals": _MockAnalyst("fundamentals", signal=0, confidence=0.2),
+        "bull": _MockResearcher("bull"),
+        "bear": _MockResearcher("bear"),
+        "trader": _MockTrader(**trader_kwargs),
+    }
+
+
+def test_neutral_gate_skips_researchers_and_trader():
+    """When all 3 analyst signals are 0 and gate is enabled, researchers and trader are NOT called."""
+    agents = _make_neutral_agents()
+    patchers, mocks = _patch_externals()
+    try:
+        with patch("pipeline.orchestrator.load_config") as mock_cfg:
+            mock_cfg.return_value = {
+                "pipeline": {"neutral_signal_gate": True},
+                "prompts": {"news_analyst": "v1", "technical_analyst": "v1",
+                            "fundamentals_analyst": "v1"},
+                "dashboard": {"auto_trade": False},
+            }
+            result = process_single_ticker(
+                "AAPL", "2024-03-15", _make_snapshot(), "NEUTRAL",
+                _make_portfolio(), [], agents=agents,
+            )
+        assert result["decision"]["decision"] == "HOLD"
+        assert result["skipped_reason"] == "neutral_gate"
+        assert result["trader_decision_id"] is None
+        assert len(agents["bull"].calls) == 0, "Bull researcher should not be called"
+        assert len(agents["bear"].calls) == 0, "Bear researcher should not be called"
+        assert len(agents["trader"].calls) == 0, "Trader should not be called"
+    finally:
+        _stop_patches(patchers)
+
+
+def test_neutral_gate_passes_when_any_signal_nonzero():
+    """If any analyst signal is non-zero, full pipeline runs even with gate enabled."""
+    agents = {
+        "news": _MockAnalyst("news", signal=0),
+        "technical": _MockAnalyst("technical", signal=1),  # non-zero
+        "fundamentals": _MockAnalyst("fundamentals", signal=0),
+        "bull": _MockResearcher("bull"),
+        "bear": _MockResearcher("bear"),
+        "trader": _MockTrader(),
+    }
+    patchers, mocks = _patch_externals()
+    try:
+        with patch("pipeline.orchestrator.load_config") as mock_cfg:
+            mock_cfg.return_value = {
+                "pipeline": {"neutral_signal_gate": True},
+                "prompts": {"news_analyst": "v1", "technical_analyst": "v1",
+                            "fundamentals_analyst": "v1", "bull_researcher": "v1",
+                            "bear_researcher": "v1", "trader": "v1"},
+                "dashboard": {"auto_trade": False},
+            }
+            result = process_single_ticker(
+                "AAPL", "2024-03-15", _make_snapshot(), "NEUTRAL",
+                _make_portfolio(), [], agents=agents,
+            )
+        assert "skipped_reason" not in result
+        assert len(agents["bull"].calls) == 1
+        assert len(agents["bear"].calls) == 1
+        assert len(agents["trader"].calls) == 1
+    finally:
+        _stop_patches(patchers)
+
+
+def test_neutral_gate_disabled_by_config():
+    """When gate is disabled, full pipeline runs even with all signals=0."""
+    agents = _make_neutral_agents()
+    patchers, mocks = _patch_externals()
+    try:
+        with patch("pipeline.orchestrator.load_config") as mock_cfg:
+            mock_cfg.return_value = {
+                "pipeline": {"neutral_signal_gate": False},
+                "prompts": {"news_analyst": "v1", "technical_analyst": "v1",
+                            "fundamentals_analyst": "v1", "bull_researcher": "v1",
+                            "bear_researcher": "v1", "trader": "v1"},
+                "dashboard": {"auto_trade": False},
+            }
+            result = process_single_ticker(
+                "AAPL", "2024-03-15", _make_snapshot(), "NEUTRAL",
+                _make_portfolio(), [], agents=agents,
+            )
+        assert "skipped_reason" not in result
+        assert len(agents["bull"].calls) == 1
+        assert len(agents["trader"].calls) == 1
+    finally:
+        _stop_patches(patchers)

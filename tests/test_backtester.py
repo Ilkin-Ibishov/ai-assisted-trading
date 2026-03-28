@@ -67,7 +67,7 @@ def _test_config(**overrides) -> dict:
             "max_position_pct": 0.05, "max_portfolio_exposure": 0.30,
             "stop_loss_pct": 0.04, "kill_switch_drawdown": 0.15,
             "earnings_proximity_days": 14, "earnings_size_reduction": 0.50,
-            "min_conviction_to_trade": 5,
+            "min_conviction_to_trade": 5, "long_only": False,
         },
         "conviction_sizing": {
             "high_threshold": 8, "high_pct": 0.04,
@@ -97,7 +97,7 @@ def _make_mock_pipeline(
         approved = decision in ("BUY", "SELL")
 
     def _pipeline(ticker, trade_date, snapshot, regime, portfolio,
-                  open_positions, *, agents=None):
+                  open_positions, *, agents=None, **kwargs):
         entry = snapshot.get("ohlcv_today", {}).get("close", 170.0)
         stop = round(entry * 0.96, 2) if decision == "BUY" else round(entry * 1.04, 2)
         return {
@@ -266,3 +266,131 @@ def test_all_positions_closed_at_end():
     for trade in result["trades"]:
         assert "exit_date" in trade
         assert trade["exit_reason"] in ("hold_days", "stop_loss", "backtest_end")
+
+
+# ═══════════════════════════════════════════════════════════════
+# DB persistence
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_trades_and_snapshots_written_to_db(tmp_path):
+    """When logging.db_path is set, trades and portfolio_snapshots appear in SQLite."""
+    import sqlite3
+    from db.db import init_db as real_init_db
+
+    db_file = tmp_path / "backtest_test.db"
+    real_init_db(db_file)
+
+    cfg = _test_config()
+    cfg["logging"] = {"db_path": str(db_file)}
+
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    ohlcv_df = _make_ohlcv_df(_RISING_PRICES)
+
+    def _snapshot(ticker, trade_date):
+        return {
+            "ticker": ticker, "trade_date": trade_date,
+            "ohlcv_today": {"close": 170.0}, "news": [],
+        }
+
+    with patch("backtest.backtester.load_config", return_value=cfg), \
+         patch("backtest.backtester.get_daily_snapshot", side_effect=_snapshot), \
+         patch("backtest.backtester.compute_market_regime", return_value="NEUTRAL"), \
+         patch("backtest.backtester._create_agents", return_value={}), \
+         patch("backtest.backtester.load_ohlcv", return_value=ohlcv_df):
+        results = run_backtest(split="validate", pipeline_fn=pipeline)
+
+    assert results["metrics"]["total_trades"] >= 1
+
+    conn = sqlite3.connect(str(db_file))
+    trade_rows = conn.execute("SELECT * FROM trades").fetchall()
+    snapshot_rows = conn.execute("SELECT * FROM portfolio_snapshots").fetchall()
+    conn.close()
+
+    # At least one trade persisted (OPEN then CLOSED)
+    assert len(trade_rows) >= 1
+    closed = [r for r in trade_rows if r[3] == "CLOSED"]  # status column
+    assert len(closed) >= 1, "Expected at least one CLOSED trade in SQLite"
+
+    # One snapshot per trading day
+    assert len(snapshot_rows) >= 1
+    # Verify new columns are present and written
+    conn2 = sqlite3.connect(str(db_file))
+    conn2.row_factory = sqlite3.Row
+    snap2 = dict(conn2.execute("SELECT * FROM portfolio_snapshots LIMIT 1").fetchone())
+    conn2.close()
+    assert "starting_capital" in snap2
+    assert snap2["starting_capital"] == 100_000.0  # default starting capital
+
+
+def test_trader_decision_id_propagated(tmp_path):
+    """Verify trader_decision_id flows from pipeline result to trades table."""
+    import sqlite3
+    from db.db import init_db as real_init_db, insert_trader_decision
+
+    db_file = tmp_path / "decision_id_test.db"
+    real_init_db(db_file)
+
+    # Insert a trader_decision row so the FK constraint is satisfied
+    td_id = insert_trader_decision(
+        ticker="AAPL", trade_date="2024-01-08", decision="BUY",
+        confidence=0.72, primary_reason="test", hold_days=5,
+        reasoning="test", market_regime="NEUTRAL",
+        bull_conviction=8, bear_conviction=5,
+        prompt_version="trader_v1", agent_call_id=None,
+        db_path=db_file,
+    )
+    assert td_id > 0, "Failed to insert trader_decision"
+
+    cfg = _test_config()
+    cfg["logging"] = {"db_path": str(db_file)}
+
+    def _pipeline_with_decision_id(
+        ticker, trade_date, snapshot, regime, portfolio,
+        open_positions, *, agents=None, **kwargs,
+    ):
+        entry = snapshot.get("ohlcv_today", {}).get("close", 170.0)
+        return {
+            "ticker": ticker, "trade_date": trade_date, "status": "complete",
+            "decision": {
+                "decision": "BUY", "confidence": 0.72,
+                "hold_days": 5, "primary_reason": "test",
+                "reasoning": "test",
+            },
+            "risk": {
+                "approved": True,
+                "rejection_reason": None,
+                "approved_shares": 10,
+                "stop_price": round(entry * 0.96, 2),
+                "notes": "test",
+            },
+            "trader_decision_id": td_id,
+        }
+
+    ohlcv_df = _make_ohlcv_df(_RISING_PRICES)
+
+    def _snapshot(ticker, trade_date):
+        return {
+            "ticker": ticker, "trade_date": trade_date,
+            "ohlcv_today": {"close": 170.0}, "news": [],
+        }
+
+    with patch("backtest.backtester.load_config", return_value=cfg), \
+         patch("backtest.backtester.get_daily_snapshot", side_effect=_snapshot), \
+         patch("backtest.backtester.compute_market_regime", return_value="NEUTRAL"), \
+         patch("backtest.backtester._create_agents", return_value={}), \
+         patch("backtest.backtester.load_ohlcv", return_value=ohlcv_df):
+        results = run_backtest(split="validate", pipeline_fn=_pipeline_with_decision_id)
+
+    assert results["metrics"]["total_trades"] >= 1
+
+    conn = sqlite3.connect(str(db_file))
+    conn.row_factory = sqlite3.Row
+    trades = conn.execute("SELECT * FROM trades").fetchall()
+    conn.close()
+
+    assert len(trades) >= 1
+    for row in trades:
+        assert row["trader_decision_id"] == td_id, (
+            f"Expected trader_decision_id={td_id}, got {row['trader_decision_id']}"
+        )

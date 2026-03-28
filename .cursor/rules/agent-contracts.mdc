@@ -6,54 +6,9 @@ alwaysApply: false
 
 # Agent Code Contracts
 
-## Data Contracts — use ONLY these fields
+## Data Contracts
+Canonical source: `context/agents.md` (AnalystOutput, ResearcherOutput, TraderDecision).
+Rule: use ONLY those fields. Signals: -1 | 0 | 1. Confidence: 0.0-1.0 clamped.
 
-```python
-@dataclass
-class AnalystOutput:
-    signal: int          # -1 | 0 | 1 only
-    confidence: float    # 0.0-1.0, always clamp
-    summary: str         # ≤ 3 sentences
-    key_fact: str
-    reasoning: str       # full CoT, never truncate
-    agent: str           # "news" | "technical" | "fundamentals"
-    ticker: str
-    trade_date: str      # YYYY-MM-DD
-
-@dataclass
-class ResearcherOutput:
-    side: str            # "bull" | "bear"
-    reasoning: str       # never truncate
-    thesis: str          # 2-3 sentences
-    conviction: int      # 1-10
-    key_catalyst: str
-    rebuttal: str
-    suggested_hold_days: int  # 3-10
-    ticker: str
-    trade_date: str
-
-@dataclass
-class TraderDecision:
-    decision: str        # "BUY" | "SELL" | "HOLD"
-    confidence: float    # 0.0-1.0
-    primary_reason: str  # exactly 1 sentence
-    hold_days: int       # 3-10
-    reasoning: str       # never truncate
-    ticker: str
-    trade_date: str
-```
-
-## Base Agent (agents/base.py)
-All agents inherit AnalystAgent(ABC): `_call_llm()`, `_parse_json()`, `_clamp_confidence()`, `_clamp_signal()`
-
-## Required Patterns
-- Load prompts via `load_prompt(agent_key)` from config/loader.py — never hardcode
-- After every `_call_llm()`, log to SQLite via `db.insert_agent_call()`
-- Confidence: always clamp to 0.0-1.0, never trust raw LLM value
-- Signals: -1, 0, 1 only — enforce via `_clamp_signal()`
-
-## Token Rules for LLM Calls
-- News articles >500 words → summarize to ≤150 words before passing
-- Pass computed indicator values (RSI=67.3, golden_cross=True), not raw OHLCV
-- Haiku (analyst) prompts: system prompt under 400 words
-- Sonnet (researcher/trader) prompts: richer but focused
+## Patterns & Token Rules
+See `context/agents.md` sections "Base Agent Pattern", "Prompt Loading", "Token Efficiency".

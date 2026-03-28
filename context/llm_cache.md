@@ -77,12 +77,7 @@ Breakdown per ticker per day:
 ---
 
 ## Neutral Signal Gate
-
-If all 3 analyst signals are 0 (neutral), the orchestrator skips bull/bear
-researchers and trader entirely — returns HOLD directly.
-
-Effect: saves ~60% of LLM calls on low-signal days (only 3 haiku calls
-instead of 3 haiku + 2 sonnet + 1 sonnet = 6 total).
+See `context/agents.md` "Neutral Signal Gate". Saves ~60% of LLM calls on low-signal days.
 
 ---
 

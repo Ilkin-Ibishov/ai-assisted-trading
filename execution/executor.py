@@ -18,6 +18,7 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from config.loader import load_config
+from utils.telegram_bot import send_alert
 from db.db import (
     expire_stale_pending_trades,
     get_pending_trade_by_id,
@@ -77,6 +78,12 @@ def submit_for_approval(
     log.info(
         "Pending trade queued: %s %s, expires %s",
         direction, ticker, expires_at,
+    )
+    send_alert(
+        f"Trade queued for approval\n"
+        f"{direction} {ticker} ({suggested_shares} shares @ ~${suggested_price:.2f})\n"
+        f"Conviction: {conviction}/10 — expires in {window} min",
+        level="INFO",
     )
     return trade_id
 
@@ -164,10 +171,22 @@ def execute_approved_trade(pending_trade_id: int) -> OrderResult:
             trade["direction"], trade["ticker"],
             result.shares or trade["suggested_shares"], result.order_id,
         )
+        send_alert(
+            f"TRADE EXECUTED\n"
+            f"{trade['direction']} {result.shares or trade['suggested_shares']} "
+            f"{trade['ticker']} @ ${entry_price:.2f}\n"
+            f"Stop-loss: ${stop_price:.2f}  Hold: {trade.get('hold_days', 5)}d",
+            level="TRADE",
+        )
     else:
         log.warning(
             "Trade execution failed for %s %s: %s",
             trade["direction"], trade["ticker"], result.error,
+        )
+        send_alert(
+            f"Trade execution failed\n"
+            f"{trade['direction']} {trade['ticker']}: {result.error}",
+            level="WARNING",
         )
 
     return result
@@ -244,6 +263,12 @@ def execute_auto_trade(
             "Auto-trade executed: %s %s %d shares (order %s)",
             direction, ticker, result.shares or shares, result.order_id,
         )
+        send_alert(
+            f"TRADE EXECUTED\n"
+            f"{direction} {result.shares or shares} {ticker} @ ${entry_price:.2f}\n"
+            f"Stop-loss: ${stop_price:.2f}  Hold: {hold_days}d",
+            level="TRADE",
+        )
 
     return result
 
@@ -265,6 +290,33 @@ def get_current_prices(tickers: list[str]) -> dict[str, float]:
         if price is not None:
             prices[ticker] = price
     return prices
+
+
+# ---------------------------------------------------------------------------
+# Paper balance hook
+# ---------------------------------------------------------------------------
+
+
+def get_paper_balance() -> float | None:
+    """Fetch current portfolio value from the paper broker.
+
+    Used by the live orchestrator at startup to initialise portfolio capital
+    from the actual paper account balance rather than a hardcoded config value.
+    The backtester uses its own internal capital tracking and never calls this.
+
+    Returns:
+        Current account value in USD, or None if the broker is unavailable
+        (caller should fall back to config default in that case).
+    """
+    try:
+        broker = get_broker()
+        val = broker.get_account_value()
+        if val is None:
+            log.warning("Could not fetch paper balance — using config default")
+        return val
+    except Exception as exc:
+        log.warning("get_paper_balance failed: %s", exc)
+        return None
 
 
 # ---------------------------------------------------------------------------

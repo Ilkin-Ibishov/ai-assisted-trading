@@ -60,6 +60,6 @@ OUTPUT: Respond with a single JSON object. No text outside the JSON.
   "decision": "BUY",
   "confidence": 0.72,
   "primary_reason": "one sentence — the single most important factor",
-  "hold_days": 5,
+  "hold_days": 5,  // integer between 3 and 10, never 0
   "reasoning": "your full step-by-step deliberation"
 }

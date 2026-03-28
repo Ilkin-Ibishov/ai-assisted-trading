@@ -456,7 +456,7 @@ approve  →  execute_approved_trade()  →  5 safety checks  →  broker.place_
 
 ### Market regime
 - BULL: SPY > SMA200 AND VIX < 20
-- BEAR: SPY < SMA200 AND VIX > 30
+- BEAR: SPY < SMA200 AND VIX > 20
 - NEUTRAL: everything else (or insufficient data)
 
 ---
@@ -696,8 +696,8 @@ ai-assisted-trading/
 | 16.5 | LLM response cache + backtester CLI | ✅ Done | 124 passed |
 | 16.6 | LLM provider abstraction (Claude + Gemini) | ✅ Done | 135 passed |
 | 17 | Technical Analyst upgrade (14 indicators, TA-Lib) | ✅ Done | 147 passed |
-| 18 | Ground truth evaluation layer | ⬜ Pending | — |
-| 19 | Baseline signal integration | ⬜ Pending | — |
+| 18 | Ground truth evaluation layer | ✅ Done | 234 passed |
+| 19 | Baseline signal integration | ✅ Done | 234 passed |
 | 20 | NYSE holiday calendar | ⬜ Pending | — |
 | 21 | Sector concentration limit | ⬜ Pending | — |
 | 22 | Phase 1 backtest (5 tickers, 3 months, Gemini) | ⬜ Pending | — |

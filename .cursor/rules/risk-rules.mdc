@@ -6,12 +6,5 @@ alwaysApply: false
 
 # Risk Manager Rules
 
-- risk/risk_manager.py is pure Python — NO LLM calls, ever
-- All risk parameters come from `config/config.yaml` `risk:` section
-- Stop-loss, kill switch, position sizing: deterministic logic only
-- Market regime computed from SPY/VIX data, not from LLM:
-  - BULL: SPY > SMA200 AND VIX < 20
-  - BEAR: SPY < SMA200 AND VIX > 30
-  - NEUTRAL: everything else
-- Never hardcode risk thresholds — always read from config
-- Write any risk logic (stop-loss, kill switch, sizing) using LLM calls → FORBIDDEN
+Canonical source: `context/risk_manager.md`.
+FORBIDDEN: Writing any LLM call in risk_manager.py. Pure Python, config-driven only.

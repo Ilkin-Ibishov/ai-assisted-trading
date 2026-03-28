@@ -44,7 +44,9 @@ MAY NOT:
 5. **Append to WALKTHROUGH.md** — add a section for the completed step following the
    existing format (goal, files created, design decisions, Definition of Done output).
    Update the "What's next" table at the bottom.
-6. Remind user to update build order checklist in PROJECT_SPEC.md Section 26
+6. **Update TECHNICAL_DEBT.md** — if any new technical debt was discovered during
+   this session, add it before closing. Use the existing [ID] format and correct section.
+7. Remind user to update build order checklist in PROJECT_SPEC.md Section 26
 
 ## Key Documents (never merge these — they serve different purposes)
 - **WALKTHROUGH.md** — living build log: what HAS been built and how

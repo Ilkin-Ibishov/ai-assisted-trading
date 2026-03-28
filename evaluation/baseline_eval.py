@@ -11,6 +11,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import random
 import sqlite3
 import sys
@@ -36,6 +37,9 @@ Decision = Literal["BUY", "SELL", "HOLD"]
 
 
 def _get_db_path(cfg: dict) -> Path:
+    env = os.environ.get("DB_PATH")
+    if env:
+        return Path(env)
     return Path(cfg["logging"]["db_path"])
 
 
@@ -374,7 +378,7 @@ def _print_report(metrics: dict) -> None:
 
     returns = metrics.get("returns", {})
     if returns:
-        print("\nNaive per-sample average return (BUY→+r, SELL→-r, HOLD→0):")
+        print("\nNaive per-sample average return (BUY->+r, SELL->-r, HOLD->0):")
         for name in ("baseline", "llm", "random"):
             block = returns.get(name, {})
             if block and block.get("samples", 0) > 0:

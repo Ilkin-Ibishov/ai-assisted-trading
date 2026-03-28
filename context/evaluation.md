@@ -14,7 +14,7 @@ evaluation/
   - Use `config/config.yaml` for:
     - `backtest` split ranges (train/validate/test).
     - `universe.tickers`.
-    - `logging.db_path` (SQLite location).
+    - `logging.db_path` (SQLite location) — overridden by `DB_PATH` env var if set.
   - Use `backtest/backtester.get_date_range(split)` to map split → (start_date, end_date).
   - Use `pipeline/pipeline.load_ohlcv(ticker)` and `_filter_ohlcv_before(df, trade_date)`
     to enforce lookahead-safe entry prices.
@@ -54,6 +54,13 @@ evaluation/
   - Uses the same sample set and draws decisions from:
     - `["BUY", "SELL", "HOLD"]` with a fixed seed (e.g. 42).
   - Evaluated with the **same** classification and return metrics.
+
+## Mandatory Caveat for Backtest Reporting
+Any backtest metric reported MUST include these notes:
+1. Survivorship bias present — results are inflated
+2. Fundamentals data is unreliable (future knowledge)
+3. Gemini backtest ≠ Claude live performance
+Never report backtest Sharpe ratio as if it were live performance.
 
 ## baseline_eval.py — Technical Baseline vs LLM Technical
 - Source data:

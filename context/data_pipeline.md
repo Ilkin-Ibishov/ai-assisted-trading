@@ -37,8 +37,43 @@ build_universe_snapshots(trade_date) -> dict[str, dict]
 ## Caching
 - OHLCV: `data/ohlcv/{ticker}.parquet`
 - News: `data/news/{ticker}/{YYYY-MM-DD}.json`
+- Fundamentals: `data/fundamentals/{ticker}.json`
 - Always check cache before fetching — never re-download unnecessarily
 - Cache is considered valid indefinitely for historical dates
+- Base data directory is configurable via `DATA_DIR` env var (default: `data`).
+  `pipeline/pipeline.py` and `agents/fundamentals_analyst.py` both read `DATA_DIR`.
+
+## News Article Quality Filters
+Three filters run on every `fetch_news_for_day()` return (both cache-hit and API-fetch paths).
+Raw articles stay in the JSON cache; filters re-apply on every read so parameters can be tuned.
+
+**Order:** empty summary → relevance → deduplication
+
+| Filter | Config key | Default | What it does |
+|--------|-----------|---------|-------------|
+| Empty summary | `data.news_filters.empty_summary_min_words` | 10 | Strips URLs, drops articles with < N words of actual content |
+| Relevance | `data.news_filters.relevance_enabled` | true | Checks ticker symbol or company name in headline + first 200 chars of summary. Short tickers (V, MA, HD) use company name only |
+| Deduplication | `data.news_filters.dedup_enabled` / `dedup_threshold` | true / 0.6 | Jaccard similarity on headline word sets; keeps longer summary |
+
+**Company name lookup:** `TICKER_NAMES` dict in `pipeline/pipeline.py` — 20 universe tickers + SPY.
+
+**Known limitation:** JPM conference hosting mentions pass the relevance filter because "J.P. Morgan" appears in headlines like "CSX to Address J.P. Morgan Conference". These are tangential, not irrelevant, but inflate article count.
+
+## News Provider: Finnhub (active)
+- Provider set via `config.yaml` → `data.news_provider: "finnhub"`
+- Endpoint: `GET https://finnhub.io/api/v1/company-news`
+- Auth: `token` query param from `FINNHUB_API_KEY` env var
+- Params: `symbol`, `from` (YYYY-MM-DD), `to` (YYYY-MM-DD) — date-only, no time
+- **Client-side time filtering is CRITICAL:** Finnhub returns all articles for calendar
+  days; must filter by UNIX timestamp → ET conversion to enforce `[window_start, window_end)`
+- Rate limit: 60 calls/min (free tier); `FINNHUB_RATE_LIMIT_SLEEP` env var (default 1.0s)
+- 429 retry: 2 attempts, 60s wait between
+- Historical depth: ~1 year on free tier
+- Field mapping: `source→author`, `datetime(UNIX)→created_at(ET ISO)`, `related(csv)→symbols(list)`
+
+## News Provider: Tiingo (available, requires Power plan $30/mo)
+- Same dispatch pattern as Finnhub; server-side time filtering via ISO datetime params
+- Free tier returns 403 for news endpoint
 
 ## yfinance Quirks to Handle
 - Use `auto_adjust=True` always (splits + dividends)
@@ -51,18 +86,5 @@ build_universe_snapshots(trade_date) -> dict[str, dict]
 - Validate: 2022-01-01 → 2023-12-31
 - Test: 2024-01-01 → 2024-12-31 (never used for tuning)
 
-## Evaluation Harness (baseline vs LLM)
-- `evaluation/baseline_eval.py` reads OHLCV from the same parquet cache via
-  `load_ohlcv(ticker)` and computes **5-business-day forward returns**:
-  - Anchor price = last close **strictly before** `trade_date`
-    (same `_filter_ohlcv_before` rule as snapshots).
-  - Forward price = close `horizon_days` (default 5) bars ahead.
-  - Forward return = `(close_forward - close_anchor) / close_anchor`.
-- Ground-truth label from forward return:
-  - `+1` if forward return > 0
-  - `-1` if forward return < 0
-  - `0` if forward return == 0
-- Baseline signal is recomputed from OHLCV using
-  `TechnicalAnalyst._compute_indicators()` +
-  `TechnicalAnalyst._compute_baseline()` to ensure it is purely
-  deterministic and lookahead-safe.
+## Evaluation Harness
+See `context/evaluation.md`. Both harnesses use `load_ohlcv()` and `_filter_ohlcv_before()` for lookahead-safe forward returns.
