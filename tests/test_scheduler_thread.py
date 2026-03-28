@@ -7,6 +7,7 @@ external APIs and are Tier 2). Focus: thread lifecycle and crash handling.
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -90,3 +91,29 @@ class TestStartSchedulerThread:
             # Thread died but main process is fine
             assert not t.is_alive()
             # We're still here — no unhandled exception
+
+
+def test_check_data_freshness_respects_DATA_DIR(monkeypatch, tmp_path: Path) -> None:
+    """Railway sets DATA_DIR to the volume; health must scan that ohlcv dir."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ohlcv = tmp_path / "ohlcv"
+    ohlcv.mkdir()
+    (ohlcv / "AAPL.parquet").write_bytes(b"stub")
+
+    from scheduler.scheduler import _check_data_freshness
+
+    assert _check_data_freshness() is True
+
+
+def test_check_data_freshness_false_when_all_parquets_stale(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    ohlcv = tmp_path / "ohlcv"
+    ohlcv.mkdir()
+    stale = ohlcv / "AAPL.parquet"
+    stale.write_bytes(b"stub")
+    old = time.time() - 50 * 3600
+    os.utime(stale, (old, old))
+
+    from scheduler.scheduler import _check_data_freshness
+
+    assert _check_data_freshness() is False

@@ -171,7 +171,7 @@ Called from FastAPI startup event (unless `DISABLE_SCHEDULER=1`).
 
 ### Morning run gates (abort if any fails)
 - Claude API must be reachable
-- Data must be fresh (parquet modified within 48h)
+- Data must be fresh (any `*.parquet` under `$DATA_DIR/ohlcv` modified within 48h; Railway: `DATA_DIR=/data/data` from `start.sh`, same as pipeline cache)
 - Kill switch must not be active
 
 ### Schedule registration

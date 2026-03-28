@@ -4,6 +4,7 @@
 - Use **pytest only**. No unittest, no nose, no other framework.
 - All test files go in `tests/`
 - **Dashboard static JS:** `tests/test_dashboard_index_js_syntax.py` runs `node --check` on each inline `<script>` in `dashboard/static/index.html` when `node` is on `PATH`. In GitHub Actions (`setup-node`), failures block merge; locally without Node the syntax test is skipped.
+- **CI (`.github/workflows/tests.yml`):** `pip install pytest` after `requirements.txt` (pytest is not a production dep); tests run as `python -m pytest tests/ -v --tb=short`.
 - Never make real network calls in any test
 - **`tests/test_execution.py`:** autouse fixture patches `execution.executor.send_alert` so trade-path executor tests do not ping Telegram when `.env` has real bot credentials (`test_telegram_bot.py` still exercises `send_alert` with mocked `telegram.Bot`)
 - Mock at the boundary only: `_call_llm`, `yf.Ticker`, Alpaca clients

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import sys
 import time
@@ -133,8 +134,12 @@ def _probe_yfinance() -> bool:
 
 
 def _check_data_freshness() -> bool:
-    """Return True if at least one parquet file was modified within 48 hours."""
-    data_dir = Path(_PROJECT_ROOT) / "data" / "ohlcv"
+    """Return True if at least one parquet file was modified within 48 hours.
+
+    Uses ``DATA_DIR`` when set (Railway volume: ``/data/data`` per start.sh) so
+    freshness matches ``pipeline.pipeline.OHLCV_CACHE_DIR``; default ``data``.
+    """
+    data_dir = Path(os.environ.get("DATA_DIR", "data")) / "ohlcv"
     if not data_dir.exists():
         return False
 

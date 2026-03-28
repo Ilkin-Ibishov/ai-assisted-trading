@@ -1,3 +1,16 @@
+## 2026-03-28 21:28:15
+
+- **`.github/workflows/tests.yml`** — `pip install pytest` in CI (not in `requirements.txt`); run `python -m pytest` so the runner always finds the module.
+- **`context/tests/test-framework.md`** — Document CI pytest install.
+- Tests: local `python -m pytest tests/ -q --tb=line` — 300 passed (pre-push).
+
+## 2026-03-28 21:27:13
+
+- **`scheduler/scheduler.py`** — `_check_data_freshness` uses `DATA_DIR` + `/ohlcv` (matches `pipeline` and Railway `start.sh`), not only `{project}/data/ohlcv`.
+- **`tests/test_scheduler_thread.py`** — Freshness tests for `DATA_DIR` and stale mtimes.
+- **`context/dashboard_execution.md`** — Document health data path.
+- Tests: `python -m pytest tests/ -q --tb=line` — 300 passed, 0 failed.
+
 ## 2026-03-28 21:22:17
 
 - **`tests/test_execution.py`** — `autouse` fixture mocks `execution.executor.send_alert` (queued / executed / failed trade alerts were hitting real Telegram with `.env` keys).
