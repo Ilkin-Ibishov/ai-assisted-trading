@@ -198,6 +198,8 @@ backtester runs as BackgroundTask. SQLite WAL mode on Railway Volume at `/data`.
 - Mount path: `/data` — persists DB, logs, OHLCV cache, news, fundamentals across deploys
 - **Without a volume, every redeploy wipes all data (DB, backtest results, cache)**
 - Volume must be created via Railway dashboard or CLI (`railway volume add -m /data`)
+- **Volume is mounted at runtime, after Docker build** — any `chown` during build is overridden.
+  Do NOT use `USER non-root` in Dockerfile with Railway volumes (permission denied on mkdir)
 
 ### Healthcheck rules (lessons learned — do not violate)
 1. **`healthcheckTimeout` must be >= 120s** in `railway.toml`. The app imports heavy
