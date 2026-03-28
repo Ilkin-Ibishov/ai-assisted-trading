@@ -1,0 +1,38 @@
+# Run pytest with Node available so dashboard/static/index.html inline JS is syntax-validated.
+name: tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install TA-Lib build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wget build-essential
+          wget -q http://prdownloads.sourceforge.net/ta-lib/ta-lib-0.4.0-src.tar.gz
+          tar -xzf ta-lib-0.4.0-src.tar.gz
+          cd ta-lib && ./configure --prefix=/usr/local && make && sudo make install
+          sudo ldconfig
+          cd .. && rm -rf ta-lib ta-lib-0.4.0-src.tar.gz
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Run tests
+        run: pytest tests/ -v --tb=short

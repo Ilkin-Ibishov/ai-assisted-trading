@@ -1,3 +1,10 @@
+## 2026-03-28 18:47:47
+
+- **`tests/test_dashboard_index_js_syntax.py`** — Extracts non-`src` inline `<script>` bodies from `dashboard/static/index.html` and validates with `node --check`; fails in CI if `GITHUB_ACTIONS` and Node missing.
+- **`.github/workflows/tests.yml`** — Ubuntu + Python 3.13 + Node 20 + TA-Lib compile + `pytest tests/`.
+- **`context/tests/test-framework.md`** — Document dashboard JS syntax test.
+- Tests: `python -m pytest tests/ -q --tb=line` — 291 passed.
+
 ## 2026-03-28 18:44:02
 
 - **`dashboard/static/index.html`** — Removed stray `}` after `renderBacktestError` (line ~1124) that caused `Uncaught SyntaxError: Unexpected token '}'` and left the UI stuck on "Loading…".

@@ -3,6 +3,7 @@
 ## Framework and location
 - Use **pytest only**. No unittest, no nose, no other framework.
 - All test files go in `tests/`
+- **Dashboard static JS:** `tests/test_dashboard_index_js_syntax.py` runs `node --check` on each inline `<script>` in `dashboard/static/index.html` when `node` is on `PATH`. In GitHub Actions (`setup-node`), failures block merge; locally without Node the syntax test is skipped.
 - Never make real network calls in any test
 - Mock at the boundary only: `_call_llm`, `yf.Ticker`, Alpaca clients
 - Use `pytest monkeypatch` or `unittest.mock.patch` — no third-party mocking libraries
