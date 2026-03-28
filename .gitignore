@@ -19,6 +19,28 @@ data/fundamentals/
 # Logs
 /logs
 
+# Large / generated reports (keep small *.md in reports/ if tracked)
+/reports/production_*.json
+
+# Railway / production snapshots (large; pull locally with scripts/pull_railway_backtesting.py)
+/backtesting/
+
+# Test / coverage / tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+.coverage
+coverage.xml
+htmlcov/
+*.cover
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
 # Temp files
 /failed_responses.txt
 /failed_responses_final.txt

@@ -1,3 +1,22 @@
+## 2026-03-28 18:35:55
+
+- **`.gitignore`** — `reports/production_*.json`; pytest/ruff/mypy/hypothesis/coverage artifacts; OS/editor noise (`.DS_Store`, `Thumbs.db`, swap files).
+- **Git** — commit scripts (`pull_railway_backtesting`, `summarize_backtest_snapshot`), `tests/test_summarize_backtest_snapshot.py`, `changes_log.md`; push to `origin/main`.
+- Tests: `python -m pytest tests/ -q --tb=line` — 289 passed.
+
+## 2026-03-28 18:11:09
+
+- **`scripts/summarize_backtest_snapshot.py`** — Builds compact `DIGEST.md` + `digest.json` from `./backtesting/trading.db` and `logs/*.json` (streaming JSONL; no raw prompts in output). ~1–5 KB typical.
+- **`tests/test_summarize_backtest_snapshot.py`** — Subprocess smoke test on tiny fixture.
+- **`scripts/pull_railway_backtesting.py`** — README line pointing to summarizer after pull.
+- Tests: `python -m pytest tests/ -v --tb=short` — 289 passed, 0 failed.
+
+## 2026-03-28 18:03:07
+
+- **`scripts/pull_railway_backtesting.py`** — Pull `/data/db/trading.db` and `/data/logs/*.json` from linked Railway service into `./backtesting/` using `railway ssh` + `base64 -w0` (avoids binary corruption from raw `cat` on Windows). Writes `backtest_runs.json` when the table exists, else error + `tables` list. Resolves `railway.cmd` for subprocess on Windows.
+- **`.gitignore`** — Ignore `/backtesting/` (large production snapshots).
+- Tests: `python -m pytest tests/ -v --tb=short` — 288 passed, 0 failed.
+
 ## 2026-03-22 02:07:25
 
 - **Context file optimization** — reduced instructional files from ~2,528 to ~1,488 lines (~41% reduction).
