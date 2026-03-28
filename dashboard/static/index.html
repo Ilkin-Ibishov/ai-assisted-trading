@@ -851,33 +851,67 @@ async function renderLogs() {
 
   $c.innerHTML = `
     ${sectionTitle('Log Viewer')}
-    <div class="flex items-center gap-3 mb-4">
-      <label class="text-xs text-muted">Date:</label>
-      <input id="log-date" type="date" value="${new Date().toISOString().slice(0,10)}"
-             class="bg-surface border border-border rounded px-2 py-1 text-sm text-gray-200"
-             onchange="loadLogs()">
-      <label class="text-xs text-muted ml-2">Lines:</label>
-      <select id="log-lines" class="bg-surface border border-border rounded px-2 py-1 text-sm text-gray-200" onchange="loadLogs()">
-        <option value="50">50</option>
-        <option value="100" selected>100</option>
-        <option value="200">200</option>
-        <option value="500">500</option>
-      </select>
-      <span id="log-count" class="text-xs text-muted ml-auto"></span>
+    <div class="flex items-center gap-4 mb-4 flex-wrap">
+      <div class="flex items-center gap-2">
+        <label class="text-xs text-muted font-medium">Date:</label>
+        <input id="log-date" type="date" value="${new Date().toISOString().slice(0,10)}"
+               class="bg-surface border border-border rounded px-3 py-1.5 text-sm text-gray-200 focus:border-blue-500 focus:outline-none"
+               onchange="loadLogs()">
+      </div>
+      <div class="flex items-center gap-2">
+        <label class="text-xs text-muted font-medium">Lines:</label>
+        <select id="log-lines" class="bg-surface border border-border rounded px-3 py-1.5 text-sm text-gray-200 focus:border-blue-500 focus:outline-none" onchange="loadLogs()">
+          <option value="50">50</option>
+          <option value="100" selected>100</option>
+          <option value="200">200</option>
+          <option value="500">500</option>
+        </select>
+      </div>
+      <div id="log-summary" class="ml-auto flex items-center gap-4 text-xs"></div>
     </div>
-    <div id="log-container" class="bg-panel border border-border rounded-lg p-3 overflow-auto" style="max-height: 70vh;">
-      <div class="text-muted text-sm">Loading…</div>
+    <div id="log-container" class="bg-panel border border-border rounded-lg overflow-auto" style="max-height: 72vh;">
+      <div class="text-muted text-sm p-4">Loading…</div>
     </div>`;
 
   await loadLogs();
   autoRefreshInterval = setInterval(() => { if (currentView === 'logs') loadLogs(); }, 10000);
 }
 
+function _fmtLogTs(raw) {
+  if (!raw) return '';
+  try {
+    const d = new Date(raw);
+    return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch { return raw.slice(11, 19) || raw; }
+}
+
+function _agentBadge(agent) {
+  const colors = {
+    news_analyst: 'bg-purple-500/20 text-purple-300',
+    technical_analyst: 'bg-cyan-500/20 text-cyan-300',
+    fundamentals_analyst: 'bg-amber-500/20 text-amber-300',
+    bull_researcher: 'bg-green-500/20 text-green-300',
+    bear_researcher: 'bg-red-500/20 text-red-300',
+    trader: 'bg-blue-500/20 text-blue-300',
+  };
+  const short = {
+    news_analyst: 'News',
+    technical_analyst: 'Technical',
+    fundamentals_analyst: 'Fundamentals',
+    bull_researcher: 'Bull',
+    bear_researcher: 'Bear',
+    trader: 'Trader',
+  };
+  const cls = colors[agent] || 'bg-gray-500/20 text-gray-300';
+  const label = short[agent] || agent;
+  return `<span class="px-2 py-0.5 rounded text-xs font-medium ${cls}">${escHtml(label)}</span>`;
+}
+
 async function loadLogs() {
   const dateEl = document.getElementById('log-date');
   const linesEl = document.getElementById('log-lines');
   const container = document.getElementById('log-container');
-  const countEl = document.getElementById('log-count');
+  const summaryEl = document.getElementById('log-summary');
   if (!dateEl || !container) return;
 
   const date = dateEl.value;
@@ -885,49 +919,65 @@ async function loadLogs() {
 
   try {
     const data = await fetchJSON(`/api/logs?date=${date}&lines=${lines}`);
-    if (countEl) countEl.textContent = `${data.count} entries`;
 
     if (!data.entries || !data.entries.length) {
-      container.innerHTML = '<div class="text-muted text-sm">No log entries for this date</div>';
+      if (summaryEl) summaryEl.innerHTML = '<span class="text-muted">0 entries</span>';
+      container.innerHTML = '<div class="text-muted text-sm p-4">No log entries for this date.</div>';
       return;
     }
 
-    const html = data.entries.map(e => {
-      if (e.raw) return `<div class="text-xs text-gray-500 py-0.5">${escHtml(e.raw)}</div>`;
+    // Compute summary stats
+    const entries = data.entries.filter(e => !e.raw);
+    const totalCost = entries.reduce((s, e) => s + (e.cost_usd || 0), 0);
+    const totalIn = entries.reduce((s, e) => s + (e.input_tokens || 0), 0);
+    const totalOut = entries.reduce((s, e) => s + (e.output_tokens || 0), 0);
+    if (summaryEl) summaryEl.innerHTML = `
+      <span class="text-muted">${data.count} entries</span>
+      <span class="text-yellow-400">${(totalIn + totalOut).toLocaleString()} tokens</span>
+      <span class="text-green-400">$${totalCost.toFixed(4)} total</span>`;
+
+    const rows = data.entries.map(e => {
+      if (e.raw) return `<tr class="border-b border-border/30"><td colspan="7" class="px-3 py-1.5 text-xs text-gray-500 font-mono">${escHtml(e.raw)}</td></tr>`;
       const ts = e.ts || e.timestamp || '';
       const agent = e.agent || '';
       const model = e.model || '';
       const ticker = e.ticker || '';
       const cost = e.cost_usd != null ? '$' + Number(e.cost_usd).toFixed(4) : '';
-      const tokens = (e.input_tokens || e.output_tokens)
-        ? `${e.input_tokens || 0}→${e.output_tokens || 0}tok`
-        : '';
+      const inTok = e.input_tokens || 0;
+      const outTok = e.output_tokens || 0;
+      const latency = e.latency_ms != null ? (e.latency_ms / 1000).toFixed(1) + 's' : '';
+      const cached = e.from_cache ? '<span class="text-xs text-emerald-400 ml-1">cache</span>' : '';
 
-      return `<div class="text-xs py-1 border-b border-border/50 flex gap-3 hover:bg-surface/50">
-        <span class="text-muted w-44 flex-shrink-0">${escHtml(ts)}</span>
-        <span class="text-blue-400 w-24 flex-shrink-0">${escHtml(agent)}</span>
-        <span class="text-gray-400 w-16 flex-shrink-0">${escHtml(ticker)}</span>
-        <span class="text-gray-500 w-32 flex-shrink-0">${escHtml(model)}</span>
-        <span class="text-yellow-400 w-20 flex-shrink-0">${tokens}</span>
-        <span class="text-green-400 w-16 flex-shrink-0">${cost}</span>
-      </div>`;
+      return `<tr class="border-b border-border/30 hover:bg-white/[0.02] transition-colors">
+        <td class="px-3 py-2 text-xs text-gray-400 font-mono whitespace-nowrap">${escHtml(_fmtLogTs(ts))}</td>
+        <td class="px-3 py-2 whitespace-nowrap">${_agentBadge(agent)}</td>
+        <td class="px-3 py-2 text-xs font-bold text-gray-200 whitespace-nowrap">${escHtml(ticker)}</td>
+        <td class="px-3 py-2 text-xs text-gray-500 whitespace-nowrap">${escHtml(model)}</td>
+        <td class="px-3 py-2 text-xs text-yellow-400 whitespace-nowrap font-mono text-right">${inTok.toLocaleString()}<span class="text-gray-600 mx-0.5">/</span>${outTok.toLocaleString()}${cached}</td>
+        <td class="px-3 py-2 text-xs text-gray-400 whitespace-nowrap font-mono text-right">${latency}</td>
+        <td class="px-3 py-2 text-xs text-green-400 whitespace-nowrap font-mono text-right">${cost}</td>
+      </tr>`;
     }).join('');
 
     container.innerHTML = `
-      <div class="text-xs py-1 border-b border-border flex gap-3 font-bold text-muted mb-1">
-        <span class="w-44 flex-shrink-0">TIMESTAMP</span>
-        <span class="w-24 flex-shrink-0">AGENT</span>
-        <span class="w-16 flex-shrink-0">TICKER</span>
-        <span class="w-32 flex-shrink-0">MODEL</span>
-        <span class="w-20 flex-shrink-0">TOKENS</span>
-        <span class="w-16 flex-shrink-0">COST</span>
-      </div>
-      ${html}`;
+      <table class="w-full text-left">
+        <thead class="sticky top-0 bg-panel z-10">
+          <tr class="border-b border-border">
+            <th class="px-3 py-2.5 text-xs font-semibold text-gray-400 uppercase tracking-wider">Time</th>
+            <th class="px-3 py-2.5 text-xs font-semibold text-gray-400 uppercase tracking-wider">Agent</th>
+            <th class="px-3 py-2.5 text-xs font-semibold text-gray-400 uppercase tracking-wider">Ticker</th>
+            <th class="px-3 py-2.5 text-xs font-semibold text-gray-400 uppercase tracking-wider">Model</th>
+            <th class="px-3 py-2.5 text-xs font-semibold text-gray-400 uppercase tracking-wider text-right">In / Out</th>
+            <th class="px-3 py-2.5 text-xs font-semibold text-gray-400 uppercase tracking-wider text-right">Latency</th>
+            <th class="px-3 py-2.5 text-xs font-semibold text-gray-400 uppercase tracking-wider text-right">Cost</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>`;
 
-    // Auto-scroll to bottom
     container.scrollTop = container.scrollHeight;
   } catch (e) {
-    container.innerHTML = `<div class="text-red-400 text-sm">Error loading logs: ${e.message}</div>`;
+    container.innerHTML = `<div class="text-red-400 text-sm p-4">Error loading logs: ${e.message}</div>`;
   }
 }
 
