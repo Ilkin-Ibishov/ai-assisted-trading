@@ -1,3 +1,8 @@
+## 2026-03-28 20:04:27
+
+- **`scripts/smoke_test_alpaca.py`** — Local Alpaca paper smoke: load `.env`, `get_broker()`, account/clock/quote/positions; optional market buy/sell. Waits for filled long before sell (avoids Alpaca wash-trade rejection when buy is still pending). Shorter wait when market closed.
+- Tests: `python -m pytest tests/ -v --tb=short` — 291 passed, 0 failed.
+
 ## 2026-03-28 19:39:16
 
 - **`pipeline/orchestrator.py`** — When `dashboard.auto_trade` is true, call `execute_auto_trade()` (real Alpaca order + DB + Telegram) instead of only `open_trade()` with empty `alpaca_order_id`.
