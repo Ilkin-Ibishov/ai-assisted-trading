@@ -58,15 +58,41 @@ _scheduler_thread = None
 
 @app.on_event("startup")
 def on_startup() -> None:
-    """Initialise DB schema and start the trading scheduler in a daemon thread."""
+    """Initialise DB schema, bootstrap data, and start scheduler."""
     global _scheduler_thread
     init_db()
     log.info("Database initialised (startup)")
 
-    import os
+    # Bootstrap OHLCV cache in background if empty (first deploy)
+    _maybe_bootstrap_ohlcv()
+
     if os.environ.get("DISABLE_SCHEDULER") != "1":
         from scheduler.scheduler import start_scheduler_thread
         _scheduler_thread = start_scheduler_thread()
+
+
+def _maybe_bootstrap_ohlcv() -> None:
+    """Fetch OHLCV data in a background thread if cache dir is empty."""
+    import threading
+
+    data_dir = Path(os.environ.get("DATA_DIR", "data")) / "ohlcv"
+    if data_dir.exists() and any(data_dir.iterdir()):
+        log.info("OHLCV cache exists — skipping bootstrap")
+        return
+
+    def _fetch() -> None:
+        try:
+            from pipeline.pipeline import fetch_ohlcv
+            cfg = load_config()
+            tickers = cfg["universe"]["tickers"]
+            log.info("Bootstrapping OHLCV data for %d tickers...", len(tickers))
+            fetch_ohlcv(tickers, "2024-01-01", "2026-12-31")
+            log.info("OHLCV bootstrap complete")
+        except Exception as exc:
+            log.error("OHLCV bootstrap failed (non-fatal): %s", exc)
+
+    t = threading.Thread(target=_fetch, daemon=True, name="ohlcv-bootstrap")
+    t.start()
 
 
 # ---------------------------------------------------------------------------
