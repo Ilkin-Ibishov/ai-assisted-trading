@@ -17,7 +17,6 @@ RUN ldconfig
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd -m -s /bin/bash trader
 WORKDIR /app
 
 COPY requirements.txt .
@@ -25,11 +24,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN chmod +x start.sh \
-    && mkdir -p /data/db /data/logs /data/cache /data/data/ohlcv /data/data/news /data/data/fundamentals
-RUN chown -R trader:trader /app /data
-
-USER trader
+RUN chmod +x start.sh
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD curl -f http://localhost:${PORT:-8000}/health || exit 1
