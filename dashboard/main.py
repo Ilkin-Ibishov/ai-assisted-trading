@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import sys
+import threading
 from collections import deque
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -18,7 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -28,8 +30,11 @@ if _PROJECT_ROOT not in sys.path:
 
 from config.loader import load_config
 from db.db import (
+    cancel_stale_backtest_runs,
     expire_stale_pending_trades,
+    finish_backtest_run,
     get_cost_summary,
+    get_interrupted_backtest_run,
     get_latest_health_check,
     get_latest_snapshot,
     get_open_positions,
@@ -39,6 +44,7 @@ from db.db import (
     get_trade_history,
     approve_pending_trade,
     init_db,
+    insert_backtest_run,
     reject_pending_trade,
 )
 from execution.executor import execute_approved_trade
@@ -66,6 +72,9 @@ def on_startup() -> None:
     # Bootstrap OHLCV cache in background if empty (first deploy)
     _maybe_bootstrap_ohlcv()
 
+    # Auto-restart interrupted backtest (from prior container crash/deploy)
+    _maybe_restart_backtest()
+
     if os.environ.get("DISABLE_SCHEDULER") != "1":
         from scheduler.scheduler import start_scheduler_thread
         _scheduler_thread = start_scheduler_thread()
@@ -92,6 +101,42 @@ def _maybe_bootstrap_ohlcv() -> None:
             log.error("OHLCV bootstrap failed (non-fatal): %s", exc)
 
     t = threading.Thread(target=_fetch, daemon=True, name="ohlcv-bootstrap")
+    t.start()
+
+
+def _maybe_restart_backtest() -> None:
+    """Check for a backtest interrupted by a prior deploy/crash and restart it."""
+    global _backtest_queue, _backtest_run_id
+
+    interrupted = get_interrupted_backtest_run()
+    if interrupted is None:
+        return
+
+    # Mark old run as interrupted, start a fresh one
+    old_id = interrupted["id"]
+    cancel_stale_backtest_runs()
+    log.info("Found interrupted backtest run id=%d (split=%s) — restarting",
+             old_id, interrupted["split"])
+
+    req = BacktestRequest(
+        split=interrupted["split"],
+        starting_capital=interrupted["starting_capital"],
+        tickers=interrupted.get("tickers"),
+        start_date=interrupted.get("start_date"),
+        end_date=interrupted.get("end_date"),
+        long_only=interrupted.get("long_only") == 1 if interrupted.get("long_only") is not None else None,
+    )
+
+    _backtest_status["running"] = True
+    _backtest_status["result"] = None
+    _backtest_status["error"] = None
+    _backtest_queue = queue.Queue(maxsize=500)
+    _backtest_run_id = _start_backtest(req)
+
+    t = threading.Thread(
+        target=_execute_backtest, args=(req, _backtest_run_id),
+        daemon=True, name="backtest-restart",
+    )
     t.start()
 
 
@@ -132,6 +177,9 @@ def api_scheduler_status() -> dict:
 # ---------------------------------------------------------------------------
 
 _backtest_status: dict = {"running": False, "result": None, "error": None}
+_backtest_queue: queue.Queue | None = None
+_backtest_lock = threading.Lock()
+_backtest_run_id: int | None = None
 
 
 class BacktestRequest(BaseModel):
@@ -144,9 +192,19 @@ class BacktestRequest(BaseModel):
     long_only: bool | None = None
 
 
-def _execute_backtest(req: BacktestRequest) -> None:
-    """Run backtest in background; update ``_backtest_status`` when done."""
+def _execute_backtest(req: BacktestRequest, run_id: int | None = None) -> None:
+    """Run backtest in background; push progress events to queue."""
     from backtest.backtester import run_backtest
+
+    global _backtest_queue
+    progress_queue = _backtest_queue  # capture reference
+
+    def _on_progress(event: dict) -> None:
+        if progress_queue is not None:
+            try:
+                progress_queue.put_nowait(event)
+            except queue.Full:
+                pass  # drop event if queue is full (backpressure)
 
     try:
         result = run_backtest(
@@ -157,27 +215,94 @@ def _execute_backtest(req: BacktestRequest) -> None:
             start_override=req.start_date,
             end_override=req.end_date,
             long_only=req.long_only,
+            on_progress=_on_progress,
         )
         _backtest_status["result"] = result
         _backtest_status["error"] = None
+        if run_id is not None:
+            finish_backtest_run(run_id, status="completed")
     except Exception as exc:
         log.error("Backtest failed: %s", exc, exc_info=True)
         _backtest_status["result"] = None
         _backtest_status["error"] = str(exc)
+        _on_progress({"type": "backtest_error", "error": str(exc)})
+        if run_id is not None:
+            finish_backtest_run(run_id, status="failed", error=str(exc))
     finally:
         _backtest_status["running"] = False
+        if progress_queue is not None:
+            progress_queue.put({"type": "__done__"})
+
+
+def _start_backtest(req: BacktestRequest) -> int | None:
+    """Record backtest run in DB and return the run_id."""
+    return insert_backtest_run(
+        split=req.split,
+        starting_capital=req.starting_capital,
+        tickers=req.tickers,
+        start_date=req.start_date,
+        end_date=req.end_date,
+        long_only=req.long_only,
+    )
 
 
 @app.post("/api/backtest/run")
 def api_backtest_run(req: BacktestRequest, bg: BackgroundTasks) -> dict:
     """Start a backtest as a background task. Only one can run at a time."""
-    if _backtest_status["running"]:
-        raise HTTPException(status_code=409, detail="A backtest is already running")
-    _backtest_status["running"] = True
-    _backtest_status["result"] = None
-    _backtest_status["error"] = None
-    bg.add_task(_execute_backtest, req)
+    global _backtest_queue, _backtest_run_id
+    with _backtest_lock:
+        if _backtest_status["running"]:
+            raise HTTPException(status_code=409, detail="A backtest is already running")
+        _backtest_status["running"] = True
+        _backtest_status["result"] = None
+        _backtest_status["error"] = None
+        _backtest_queue = queue.Queue(maxsize=500)
+        _backtest_run_id = _start_backtest(req)
+    bg.add_task(_execute_backtest, req, _backtest_run_id)
     return {"status": "started"}
+
+
+@app.get("/api/backtest/stream")
+def api_backtest_stream() -> StreamingResponse:
+    """SSE endpoint streaming backtest progress events."""
+
+    def _generate():
+        q = _backtest_queue
+        if q is None:
+            yield f"data: {json.dumps({'type': 'error', 'error': 'No backtest running'})}\n\n"
+            return
+
+        while True:
+            try:
+                event = q.get(timeout=30.0)
+            except queue.Empty:
+                # Send heartbeat to keep connection alive
+                yield ": heartbeat\n\n"
+                if not _backtest_status["running"]:
+                    yield f"data: {json.dumps({'type': 'stream_end'})}\n\n"
+                    return
+                continue
+
+            if event.get("type") == "__done__":
+                yield f"data: {json.dumps({'type': 'stream_end'})}\n\n"
+                return
+
+            # Skip backtest_complete — too large for SSE; frontend fetches via status
+            if event.get("type") == "backtest_complete":
+                yield f"data: {json.dumps({'type': 'backtest_complete'})}\n\n"
+                continue
+
+            yield f"data: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/backtest/status")

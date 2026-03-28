@@ -121,6 +121,7 @@ def _make_mock_pipeline(
 def _run_test_backtest(
     *, pipeline_fn, prices, snapshot_close=170.0,
     config_overrides=None, split="validate",
+    on_progress=None,
 ):
     """Set up all mocks and run backtest."""
     cfg = _test_config(**(config_overrides or {}))
@@ -138,7 +139,10 @@ def _run_test_backtest(
          patch("backtest.backtester.compute_market_regime", return_value="NEUTRAL"), \
          patch("backtest.backtester._create_agents", return_value={}), \
          patch("backtest.backtester.load_ohlcv", return_value=ohlcv_df):
-        return run_backtest(split=split, pipeline_fn=pipeline_fn)
+        return run_backtest(
+            split=split, pipeline_fn=pipeline_fn,
+            on_progress=on_progress,
+        )
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -394,3 +398,93 @@ def test_trader_decision_id_propagated(tmp_path):
         assert row["trader_decision_id"] == td_id, (
             f"Expected trader_decision_id={td_id}, got {row['trader_decision_id']}"
         )
+
+
+# ═══════════════════════════════════════════════════════════════
+# on_progress callback tests
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_on_progress_receives_all_event_types():
+    """Callback receives backtest_started, day_complete, trade_opened,
+    trade_closed, and backtest_complete events."""
+    events = []
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    _run_test_backtest(
+        pipeline_fn=pipeline, prices=_RISING_PRICES,
+        on_progress=events.append,
+    )
+    types = {e["type"] for e in events}
+    assert "backtest_started" in types
+    assert "day_complete" in types
+    assert "trade_opened" in types
+    assert "trade_closed" in types
+    assert "backtest_complete" in types
+
+
+def test_on_progress_none_does_not_break():
+    """Backtest works identically with on_progress=None (default)."""
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    result = _run_test_backtest(
+        pipeline_fn=pipeline, prices=_RISING_PRICES,
+        on_progress=None,
+    )
+    assert result["metrics"]["total_trades"] >= 1
+    assert len(result["equity_curve"]) > 0
+
+
+def test_on_progress_day_count_matches():
+    """Number of day_complete events equals days_processed."""
+    events = []
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    result = _run_test_backtest(
+        pipeline_fn=pipeline, prices=_RISING_PRICES,
+        on_progress=events.append,
+    )
+    day_events = [e for e in events if e["type"] == "day_complete"]
+    assert len(day_events) == result["days_processed"]
+
+
+def test_on_progress_callback_error_ignored():
+    """A crashing callback does not kill the backtest."""
+    def _bad_callback(event):
+        raise RuntimeError("boom")
+
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    result = _run_test_backtest(
+        pipeline_fn=pipeline, prices=_RISING_PRICES,
+        on_progress=_bad_callback,
+    )
+    assert result["metrics"]["total_trades"] >= 1
+
+
+def test_on_progress_trade_opened_fields():
+    """trade_opened events contain expected fields."""
+    events = []
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    _run_test_backtest(
+        pipeline_fn=pipeline, prices=_RISING_PRICES,
+        on_progress=events.append,
+    )
+    opened = [e for e in events if e["type"] == "trade_opened"]
+    assert len(opened) >= 1
+    for e in opened:
+        assert "date" in e
+        assert "ticker" in e
+        assert "direction" in e
+        assert "entry_price" in e
+        assert "shares" in e
+        assert "stop_price" in e
+
+
+def test_on_progress_equity_matches_curve():
+    """Equity points from day_complete events match result equity_curve."""
+    events = []
+    pipeline = _make_mock_pipeline(decision="BUY", hold_days=3)
+    result = _run_test_backtest(
+        pipeline_fn=pipeline, prices=_RISING_PRICES,
+        on_progress=events.append,
+    )
+    day_events = [e for e in events if e["type"] == "day_complete"]
+    event_points = [e["equity_point"] for e in day_events]
+    assert event_points == result["equity_curve"]

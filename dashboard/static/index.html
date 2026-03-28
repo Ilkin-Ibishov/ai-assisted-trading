@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI Trading Dashboard</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script>
     tailwind.config = {
       darkMode: 'class',
@@ -52,11 +53,14 @@
         <p class="text-muted text-xs mt-1">Dashboard v0.1</p>
       </div>
       <div class="flex-1 py-2">
+        <div class="text-xs text-green-400 font-bold tracking-wider px-4 pt-3 pb-1">LIVE TRADING</div>
         <a onclick="navigate('universe')"  class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="universe">Universe</a>
         <a onclick="navigate('pending')"   class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="pending">Pending Trades</a>
         <a onclick="navigate('positions')" class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="positions">Positions</a>
         <a onclick="navigate('history')"   class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="history">Trade History</a>
+        <div class="text-xs text-purple-400 font-bold tracking-wider px-4 pt-4 pb-1 border-t border-border mt-2">BACKTESTING</div>
         <a onclick="navigate('backtest')" class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="backtest">Backtest</a>
+        <div class="text-xs text-muted font-bold tracking-wider px-4 pt-4 pb-1 border-t border-border mt-2">SYSTEM</div>
         <a onclick="navigate('costs')"     class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="costs">API Costs</a>
         <a onclick="navigate('health')"    class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="health">System Health</a>
         <a onclick="navigate('logs')"      class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="logs">Logs</a>
@@ -85,6 +89,14 @@ let currentView = 'universe';
 let currentTicker = null;
 let pendingCountdownInterval = null;
 let autoRefreshInterval = null;
+
+// Backtest streaming state
+let backtestSSE = null;
+let backtestEquityCurve = [];
+let backtestTrades = [];
+let backtestOpenPositions = [];
+let backtestChart = null;
+let backtestLastEvent = null;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -146,8 +158,13 @@ function minutesUntil(isoStr) {
   return Math.max(0, Math.floor(diff / 60000));
 }
 
-function sectionTitle(text) {
-  return `<h2 class="text-lg font-bold text-gray-100 mb-4">${text}</h2>`;
+function sectionTitle(text, mode = null) {
+  const badge = mode === 'live'
+    ? ' <span class="bg-green-900/50 text-green-400 text-xs px-2 py-0.5 rounded-full ml-2 align-middle">\u25CF LIVE</span>'
+    : mode === 'backtest'
+    ? ' <span class="bg-purple-900/50 text-purple-400 text-xs px-2 py-0.5 rounded-full ml-2 align-middle">\u25CF BACKTEST</span>'
+    : '';
+  return `<h2 class="text-lg font-bold text-gray-100 mb-4">${text}${badge}</h2>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +188,7 @@ function clearIntervals() {
   if (pendingCountdownInterval) { clearInterval(pendingCountdownInterval); pendingCountdownInterval = null; }
   if (autoRefreshInterval) { clearInterval(autoRefreshInterval); autoRefreshInterval = null; }
   if (backtestPollInterval) { clearInterval(backtestPollInterval); backtestPollInterval = null; }
+  if (backtestSSE) { backtestSSE.close(); backtestSSE = null; }
 }
 
 function renderView() {
@@ -260,7 +278,7 @@ async function renderUniverse() {
       rows = `<tr><td colspan="6" class="px-3 py-8 text-center text-muted">No signals for ${data.trade_date}</td></tr>`;
     }
 
-    $c.innerHTML = sectionTitle(`Universe &mdash; ${data.trade_date}`) +
+    $c.innerHTML = sectionTitle(`Universe &mdash; ${data.trade_date}`, 'live') +
       tableWrap(['Ticker', 'News', 'Tech', 'Fund', 'Avg Conf', 'Summary'], rows);
   } catch (e) {
     $c.innerHTML = `<p class="text-red-400">Error loading universe: ${e.message}</p>`;
@@ -300,7 +318,7 @@ async function renderPending() {
       rows = `<tr><td colspan="9" class="px-3 py-8 text-center text-muted">No pending trades</td></tr>`;
     }
 
-    $c.innerHTML = sectionTitle('Pending Trades') +
+    $c.innerHTML = sectionTitle('Pending Trades', 'live') +
       tableWrap(['Ticker', 'Dir', 'Shares', 'Price', 'Conv', 'Conf', 'Reason', 'Expires', 'Actions'], rows);
 
     // Live countdown every second
@@ -393,7 +411,7 @@ async function renderPositions() {
       rows = `<tr><td colspan="6" class="px-3 py-8 text-center text-muted">No open positions</td></tr>`;
     }
 
-    $c.innerHTML = sectionTitle('Open Positions') + summaryHtml +
+    $c.innerHTML = sectionTitle('Open Positions', 'live') + summaryHtml +
       tableWrap(['Ticker', 'Entry', 'Shares', 'Stop', 'Target Exit', 'Trade ID'], rows);
   } catch (e) {
     $c.innerHTML = `<p class="text-red-400">Error loading positions: ${e.message}</p>`;
@@ -668,7 +686,7 @@ async function renderHistory() {
       rows = `<tr><td colspan="9" class="px-3 py-8 text-center text-muted">No trade history</td></tr>`;
     }
 
-    $c.innerHTML = sectionTitle('Trade History') +
+    $c.innerHTML = sectionTitle('Trade History', 'live') +
       tableWrap(['Ticker', 'Dir', 'Status', 'Entry', 'Exit', 'Shares', 'PnL $', 'PnL %', 'Exit Reason'], rows);
   } catch (e) {
     $c.innerHTML = `<p class="text-red-400">Error loading history: ${e.message}</p>`;
@@ -676,7 +694,7 @@ async function renderHistory() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Backtest
+// 7. Backtest (live streaming via SSE)
 // ---------------------------------------------------------------------------
 let backtestPollInterval = null;
 
@@ -687,15 +705,15 @@ async function renderBacktest() {
   const defaultTickers = 'AAPL,MSFT,GOOGL,AMZN,NVDA,META,TSLA,JPM,V,UNH,XOM,LLY,JNJ,WMT,MA,PG,HD,MRK,AVGO,CVX';
 
   $c.innerHTML = `
-    ${sectionTitle('Backtest')}
-    <div class="bg-panel border border-border rounded-lg p-4 mb-4">
-      <h3 class="text-sm font-bold text-muted mb-3">RUN BACKTEST</h3>
+    ${sectionTitle('Backtest', 'backtest')}
+    <div class="bg-panel border border-border border-l-2 border-l-purple-500 rounded-lg p-4 mb-4">
+      <h3 class="text-sm font-bold text-purple-400 mb-3">RUN BACKTEST</h3>
       <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
         <div>
           <label class="block text-xs text-muted mb-1">Split</label>
           <select id="bt-split" class="w-full bg-surface border border-border rounded px-3 py-2 text-sm text-gray-200">
-            <option value="train">Train (2018–2021)</option>
-            <option value="validate" selected>Validate (2022–2023)</option>
+            <option value="train">Train (2018-2021)</option>
+            <option value="validate" selected>Validate (2022-2023)</option>
           </select>
         </div>
         <div>
@@ -707,17 +725,60 @@ async function renderBacktest() {
           <input id="bt-tickers" type="text" value="${defaultTickers}" class="w-full bg-surface border border-border rounded px-3 py-2 text-sm text-gray-200">
         </div>
       </div>
-      <button id="bt-run-btn" onclick="startBacktest()" class="bg-blue-700 hover:bg-blue-600 text-white text-sm px-4 py-2 rounded">Run Backtest</button>
+      <button id="bt-run-btn" onclick="startBacktest()" class="bg-purple-700 hover:bg-purple-600 text-white text-sm px-4 py-2 rounded">Run Backtest</button>
     </div>
-    <div id="bt-status" class="bg-panel border border-border rounded-lg p-4">
+
+    <!-- Live progress panel (hidden until backtest starts) -->
+    <div id="bt-live" class="hidden">
+      <!-- Progress bar -->
+      <div class="bg-panel border border-border border-l-2 border-l-purple-500 rounded-lg p-4 mb-4">
+        <div class="flex justify-between text-sm mb-2">
+          <span class="text-purple-400 font-bold text-xs tracking-wider">SIMULATION PROGRESS</span>
+          <span id="bt-progress-text" class="text-gray-300">0 / 0 days</span>
+        </div>
+        <div class="w-full bg-border rounded-full h-3">
+          <div id="bt-progress-bar" class="bg-purple-500 h-3 rounded-full transition-all" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <!-- Simulated metric cards -->
+      <div id="bt-live-metrics" class="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-4"></div>
+
+      <!-- Equity curve chart -->
+      <div class="bg-panel border border-border border-l-2 border-l-purple-500 rounded-lg p-4 mb-4">
+        <h3 class="text-sm font-bold text-purple-400 mb-3">SIMULATED EQUITY CURVE</h3>
+        <div style="height: 250px; position: relative;">
+          <canvas id="bt-equity-chart"></canvas>
+        </div>
+      </div>
+
+      <!-- Two-column: Simulated Positions | Simulated Trades -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
+        <div class="bg-panel border border-border border-l-2 border-l-purple-500 rounded-lg p-4">
+          <h3 class="text-sm font-bold text-purple-400 mb-3">SIMULATED POSITIONS</h3>
+          <div id="bt-positions" class="overflow-auto" style="max-height: 300px;">
+            <div class="text-muted text-sm">No open positions</div>
+          </div>
+        </div>
+        <div class="bg-panel border border-border border-l-2 border-l-purple-500 rounded-lg p-4">
+          <h3 class="text-sm font-bold text-purple-400 mb-3">SIMULATED TRADES</h3>
+          <div id="bt-trades" class="overflow-auto" style="max-height: 300px;">
+            <div class="text-muted text-sm">No trades yet</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Static status / final results (shown when no live stream) -->
+    <div id="bt-status" class="bg-panel border border-border border-l-2 border-l-purple-500 rounded-lg p-4">
       <div class="text-muted text-sm">No backtest running</div>
     </div>`;
 
-  // Check if one is already running
+  // Check if one is already running or has results
   try {
     const st = await fetchJSON('/api/backtest/status');
-    if (st.running) startBacktestPolling();
-    else if (st.result) renderBacktestResult(st.result);
+    if (st.running) connectBacktestStream();
+    else if (st.result) renderBacktestFinalResult(st.result);
     else if (st.error) renderBacktestError(st.error);
   } catch {}
 }
@@ -730,7 +791,7 @@ async function startBacktest() {
 
   const btn = document.getElementById('bt-run-btn');
   btn.disabled = true;
-  btn.textContent = 'Starting…';
+  btn.textContent = 'Starting\u2026';
 
   try {
     await fetchJSON('/api/backtest/run', {
@@ -738,7 +799,12 @@ async function startBacktest() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ split, starting_capital: capital, tickers }),
     });
-    startBacktestPolling();
+    // Reset streaming state
+    backtestEquityCurve = [];
+    backtestTrades = [];
+    backtestOpenPositions = [];
+    backtestLastEvent = null;
+    connectBacktestStream();
   } catch (e) {
     btn.disabled = false;
     btn.textContent = 'Run Backtest';
@@ -747,56 +813,314 @@ async function startBacktest() {
   }
 }
 
-function startBacktestPolling() {
-  const el = document.getElementById('bt-status');
+// --- SSE connection ---
+function connectBacktestStream() {
+  // Show live panel, hide static status
+  const liveEl = document.getElementById('bt-live');
+  const statusEl = document.getElementById('bt-status');
+  if (liveEl) liveEl.classList.remove('hidden');
+  if (statusEl) statusEl.classList.add('hidden');
   const btn = document.getElementById('bt-run-btn');
-  if (btn) { btn.disabled = true; btn.textContent = 'Running…'; }
-  if (el) el.innerHTML = '<div class="flex items-center gap-3"><div class="spinner"></div><span class="text-muted text-sm">Backtest running…</span></div>';
+  if (btn) { btn.disabled = true; btn.textContent = 'Running\u2026'; }
 
-  if (backtestPollInterval) clearInterval(backtestPollInterval);
-  backtestPollInterval = setInterval(async () => {
+  // Close existing SSE if any
+  if (backtestSSE) { backtestSSE.close(); backtestSSE = null; }
+
+  // Initialize chart
+  initEquityChart();
+
+  backtestSSE = new EventSource('/api/backtest/stream');
+
+  backtestSSE.onmessage = (e) => {
     try {
-      const st = await fetchJSON('/api/backtest/status');
-      if (!st.running) {
-        clearInterval(backtestPollInterval);
-        backtestPollInterval = null;
-        if (btn) { btn.disabled = false; btn.textContent = 'Run Backtest'; }
-        if (st.result) renderBacktestResult(st.result);
-        else if (st.error) renderBacktestError(st.error);
-      }
-    } catch {}
-  }, 5000);
+      const event = JSON.parse(e.data);
+      handleBacktestEvent(event);
+    } catch (err) {
+      console.warn('SSE parse error:', err);
+    }
+  };
+
+  backtestSSE.onerror = () => {
+    console.warn('SSE connection error, will auto-reconnect');
+  };
 }
 
-function renderBacktestResult(r) {
+function handleBacktestEvent(event) {
+  switch (event.type) {
+    case 'backtest_started':
+      btUpdateProgress(0, event.total_days);
+      break;
+
+    case 'day_complete':
+      backtestLastEvent = event;
+      backtestOpenPositions = event.open_positions || [];
+      backtestEquityCurve.push(event.equity_point);
+      btUpdateProgress(event.day_index + 1, event.total_days);
+      btUpdateLiveMetrics(event);
+      btUpdateEquityChart(event.equity_point);
+      btUpdatePositionsTable(event.open_positions || []);
+      break;
+
+    case 'trade_opened':
+      backtestTrades.unshift({ ...event, action: 'OPENED' });
+      btUpdateTradesTable();
+      break;
+
+    case 'trade_closed':
+      backtestTrades.unshift({ ...event, action: 'CLOSED' });
+      btUpdateTradesTable();
+      break;
+
+    case 'backtest_complete':
+    case 'stream_end':
+      if (backtestSSE) { backtestSSE.close(); backtestSSE = null; }
+      const btn2 = document.getElementById('bt-run-btn');
+      if (btn2) { btn2.disabled = false; btn2.textContent = 'Run Backtest'; }
+      // Fetch final result
+      fetchJSON('/api/backtest/status').then(st => {
+        if (st.result) renderBacktestFinalResult(st.result);
+        else if (st.error) renderBacktestError(st.error);
+      }).catch(() => {});
+      break;
+
+    case 'backtest_error':
+      if (backtestSSE) { backtestSSE.close(); backtestSSE = null; }
+      renderBacktestError(event.error);
+      break;
+
+    case 'error':
+      if (backtestSSE) { backtestSSE.close(); backtestSSE = null; }
+      break;
+  }
+}
+
+// --- Live DOM update helpers ---
+function btUpdateProgress(current, total) {
+  const pct = total > 0 ? (current / total * 100) : 0;
+  const bar = document.getElementById('bt-progress-bar');
+  const text = document.getElementById('bt-progress-text');
+  if (bar) bar.style.width = pct.toFixed(1) + '%';
+  if (text) text.textContent = `${current} / ${total} days (${pct.toFixed(0)}%)`;
+}
+
+function btUpdateLiveMetrics(ev) {
+  const el = document.getElementById('bt-live-metrics');
+  if (!el) return;
+  const cards = [
+    ['Sim Date', ev.date, ''],
+    ['Simulated Portfolio', fmt$(ev.portfolio_value), ''],
+    ['Cash', fmt$(ev.cash), ''],
+    ['Total P&L', fmt$(ev.total_pnl), pnlClass(ev.total_pnl)],
+    ['Trades', ev.total_trades, ''],
+  ];
+  el.innerHTML = cards.map(([label, val, cls]) => `
+    <div class="bg-surface border border-border border-l-2 border-l-purple-500/50 rounded p-3">
+      <div class="text-purple-300 text-xs font-bold tracking-wider mb-1">${label.toUpperCase()}</div>
+      <div class="text-lg font-bold ${cls || 'text-gray-100'}">${val}</div>
+    </div>`).join('');
+}
+
+// --- Chart.js equity curve ---
+function initEquityChart() {
+  if (backtestChart) { backtestChart.destroy(); backtestChart = null; }
+  const canvas = document.getElementById('bt-equity-chart');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  backtestChart = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels: backtestEquityCurve.map(p => p.date),
+      datasets: [{
+        label: 'Simulated Portfolio Value',
+        data: backtestEquityCurve.map(p => p.value),
+        borderColor: '#8b5cf6',
+        backgroundColor: 'rgba(139,92,246,0.1)',
+        fill: true,
+        tension: 0.1,
+        pointRadius: 0,
+        borderWidth: 2,
+      }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: { duration: 0 },
+      scales: {
+        x: {
+          ticks: { maxTicksLimit: 10, color: '#6b7280', font: { size: 10 } },
+          grid: { color: '#2a2d3a' },
+        },
+        y: {
+          ticks: { color: '#6b7280', callback: v => '$' + v.toLocaleString() },
+          grid: { color: '#2a2d3a' },
+        },
+      },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            label: ctx => '$' + ctx.parsed.y.toLocaleString(undefined, { minimumFractionDigits: 2 }),
+          },
+        },
+      },
+    },
+  });
+}
+
+function btUpdateEquityChart(point) {
+  if (!backtestChart) return;
+  backtestChart.data.labels.push(point.date);
+  backtestChart.data.datasets[0].data.push(point.value);
+  backtestChart.update('none');
+}
+
+// --- Position and trade tables ---
+function btUpdatePositionsTable(positions) {
+  const el = document.getElementById('bt-positions');
+  if (!el) return;
+  if (!positions.length) {
+    el.innerHTML = '<div class="text-muted text-sm">No open positions</div>';
+    return;
+  }
+  const headers = ['Ticker', 'Dir', 'Entry', 'Current', 'Shares', 'Days'];
+  const rows = positions.map(p => tableRow([
+    `<span class="font-bold text-purple-400">${p.ticker}</span>`,
+    `<span class="${p.direction === 'BUY' ? 'text-green-400' : 'text-red-400'}">${p.direction}</span>`,
+    fmt$(p.entry_price),
+    fmt$(p.current_price),
+    p.shares,
+    p.days_held,
+  ])).join('');
+  el.innerHTML = tableWrap(headers, rows);
+}
+
+function btUpdateTradesTable() {
+  const el = document.getElementById('bt-trades');
+  if (!el) return;
+  const recent = backtestTrades.slice(0, 30);
+  if (!recent.length) {
+    el.innerHTML = '<div class="text-muted text-sm">No trades yet</div>';
+    return;
+  }
+  const headers = ['Date', 'Action', 'Ticker', 'Dir', 'Price', 'P&L'];
+  const rows = recent.map(t => {
+    const isOpen = t.action === 'OPENED';
+    return tableRow([
+      t.date,
+      `<span class="${isOpen ? 'text-purple-400' : 'text-yellow-400'}">${t.action}</span>`,
+      `<span class="font-bold">${t.ticker}</span>`,
+      `<span class="${t.direction === 'BUY' ? 'text-green-400' : 'text-red-400'}">${t.direction}</span>`,
+      isOpen ? fmt$(t.entry_price) : fmt$(t.exit_price),
+      isOpen ? '\u2014' : `<span class="${pnlClass(t.net_pnl)}">${fmt$(t.net_pnl)}</span>`,
+    ]);
+  }).join('');
+  el.innerHTML = tableWrap(headers, rows);
+}
+
+// --- Final results (after backtest completes) ---
+function renderBacktestFinalResult(r) {
+  // Hide live panel, show status panel
+  const liveEl = document.getElementById('bt-live');
+  if (liveEl) liveEl.classList.add('hidden');
   const el = document.getElementById('bt-status');
   if (!el) return;
+  el.classList.remove('hidden');
+
+  const m = r.metrics || {};
+  const netPnl = (m.ending_value || 0) - (r.starting_capital || 0);
 
   const metrics = [
-    ['Total Trades', r.total_trades ?? '—'],
-    ['Win Rate', r.win_rate != null ? (r.win_rate * 100).toFixed(1) + '%' : '—'],
-    ['Net P&L', fmt$(r.net_pnl)],
-    ['Return %', r.total_return_pct != null ? r.total_return_pct.toFixed(2) + '%' : '—'],
-    ['Sharpe Ratio', r.sharpe_ratio != null ? r.sharpe_ratio.toFixed(3) : '—'],
-    ['Max Drawdown', r.max_drawdown_pct != null ? r.max_drawdown_pct.toFixed(2) + '%' : '—'],
-    ['Final Capital', fmt$(r.final_capital)],
-    ['Avg Hold Days', r.avg_hold_days != null ? r.avg_hold_days.toFixed(1) : '—'],
+    ['Total Trades', m.total_trades ?? '\u2014'],
+    ['Win Rate', m.win_rate != null ? (m.win_rate * 100).toFixed(1) + '%' : '\u2014'],
+    ['Net P&L', `<span class="${pnlClass(netPnl)}">${fmt$(netPnl)}</span>`],
+    ['Return %', m.total_return_pct != null ? m.total_return_pct.toFixed(2) + '%' : '\u2014'],
+    ['Sharpe Ratio', m.sharpe_ratio != null ? m.sharpe_ratio.toFixed(3) : '\u2014'],
+    ['Max Drawdown', m.max_drawdown_pct != null ? m.max_drawdown_pct.toFixed(2) + '%' : '\u2014'],
+    ['Final Capital', fmt$(m.ending_value)],
+    ['Avg Hold Days', m.avg_hold_days != null ? m.avg_hold_days.toFixed(1) : '\u2014'],
   ];
 
   const cards = metrics.map(([label, val]) => `
-    <div class="bg-surface border border-border rounded p-3">
-      <div class="text-muted text-xs font-bold tracking-wider mb-1">${label.toUpperCase()}</div>
+    <div class="bg-surface border border-border border-l-2 border-l-purple-500/50 rounded p-3">
+      <div class="text-purple-300 text-xs font-bold tracking-wider mb-1">${label.toUpperCase()}</div>
       <div class="text-lg font-bold text-gray-100">${val}</div>
     </div>`).join('');
 
+  // Build final equity curve chart if available
+  const eqCurve = r.equity_curve || [];
+  let chartHtml = '';
+  if (eqCurve.length > 0) {
+    chartHtml = `
+      <div class="bg-panel border border-border border-l-2 border-l-purple-500 rounded-lg p-4 mt-4">
+        <h3 class="text-sm font-bold text-purple-400 mb-3">SIMULATED EQUITY CURVE</h3>
+        <div style="height: 250px; position: relative;">
+          <canvas id="bt-final-chart"></canvas>
+        </div>
+      </div>`;
+  }
+
   el.innerHTML = `
-    <h3 class="text-sm font-bold text-muted mb-3">RESULTS</h3>
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">${cards}</div>`;
+    <h3 class="text-sm font-bold text-purple-400 mb-3">BACKTEST RESULTS</h3>
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">${cards}</div>
+    ${chartHtml}`;
+
+  // Render final equity chart
+  if (eqCurve.length > 0) {
+    const fCtx = document.getElementById('bt-final-chart')?.getContext('2d');
+    if (fCtx) {
+      new Chart(fCtx, {
+        type: 'line',
+        data: {
+          labels: eqCurve.map(p => p.date),
+          datasets: [{
+            label: 'Simulated Portfolio Value',
+            data: eqCurve.map(p => p.value),
+            borderColor: '#8b5cf6',
+            backgroundColor: 'rgba(139,92,246,0.1)',
+            fill: true,
+            tension: 0.1,
+            pointRadius: 0,
+            borderWidth: 2,
+          }],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            x: {
+              ticks: { maxTicksLimit: 12, color: '#6b7280', font: { size: 10 } },
+              grid: { color: '#2a2d3a' },
+            },
+            y: {
+              ticks: { color: '#6b7280', callback: v => '$' + v.toLocaleString() },
+              grid: { color: '#2a2d3a' },
+            },
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                label: ctx => '$' + ctx.parsed.y.toLocaleString(undefined, { minimumFractionDigits: 2 }),
+              },
+            },
+          },
+        },
+      });
+    }
+  }
 }
 
 function renderBacktestError(err) {
+  const liveEl = document.getElementById('bt-live');
+  if (liveEl) liveEl.classList.add('hidden');
   const el = document.getElementById('bt-status');
-  if (el) el.innerHTML = `<div class="text-red-400 text-sm"><span class="font-bold">Error:</span> ${err}</div>`;
+  if (el) {
+    el.classList.remove('hidden');
+    el.innerHTML = `<div class="text-red-400 text-sm"><span class="font-bold">Error:</span> ${err}</div>`;
+  }
+  const btn = document.getElementById('bt-run-btn');
+  if (btn) { btn.disabled = false; btn.textContent = 'Run Backtest'; }
+}
 }
 
 // ---------------------------------------------------------------------------

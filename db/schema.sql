@@ -148,6 +148,20 @@ CREATE TABLE IF NOT EXISTS llm_response_cache (
 CREATE INDEX IF NOT EXISTS idx_cache_key
 ON llm_response_cache(cache_key);
 
+CREATE TABLE IF NOT EXISTS backtest_runs (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_ts        TEXT    NOT NULL,
+    finished_ts       TEXT,
+    status            TEXT    NOT NULL DEFAULT 'running',
+    split             TEXT    NOT NULL,
+    starting_capital  REAL    NOT NULL,
+    tickers           TEXT,
+    start_date        TEXT,
+    end_date          TEXT,
+    long_only         INTEGER,
+    error             TEXT
+);
+
 CREATE TABLE IF NOT EXISTS pending_trades (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     ts                  TEXT    NOT NULL,

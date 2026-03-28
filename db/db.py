@@ -1034,6 +1034,110 @@ def get_pending_trade_by_id(
 
 
 # ---------------------------------------------------------------------------
+# Backtest runs
+# ---------------------------------------------------------------------------
+
+
+def insert_backtest_run(
+    split: str,
+    starting_capital: float,
+    tickers: list[str] | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    long_only: bool | None = None,
+    *,
+    db_path: Path | None = None,
+) -> int:
+    """Record a new backtest run. Returns the row id (-1 on failure)."""
+    try:
+        conn = _connect(db_path)
+        cur = conn.execute(
+            """INSERT INTO backtest_runs
+               (started_ts, status, split, starting_capital, tickers,
+                start_date, end_date, long_only)
+               VALUES (?, 'running', ?, ?, ?, ?, ?, ?)""",
+            (
+                _utcnow(), split, starting_capital,
+                json.dumps(tickers) if tickers else None,
+                start_date, end_date,
+                1 if long_only else (0 if long_only is False else None),
+            ),
+        )
+        conn.commit()
+        row_id = cur.lastrowid
+        conn.close()
+        return row_id
+    except sqlite3.Error as exc:
+        log.error("insert_backtest_run failed: %s", exc)
+        return -1
+
+
+def finish_backtest_run(
+    run_id: int,
+    status: str = "completed",
+    error: str | None = None,
+    *,
+    db_path: Path | None = None,
+) -> None:
+    """Mark a backtest run as completed or failed."""
+    try:
+        conn = _connect(db_path)
+        conn.execute(
+            """UPDATE backtest_runs
+               SET finished_ts = ?, status = ?, error = ?
+               WHERE id = ?""",
+            (_utcnow(), status, error, run_id),
+        )
+        conn.commit()
+        conn.close()
+    except sqlite3.Error as exc:
+        log.error("finish_backtest_run failed for id=%d: %s", run_id, exc)
+
+
+def get_interrupted_backtest_run(
+    *,
+    db_path: Path | None = None,
+) -> dict | None:
+    """Return the most recent backtest run with status='running', or None."""
+    try:
+        conn = _connect(db_path)
+        row = conn.execute(
+            """SELECT * FROM backtest_runs
+               WHERE status = 'running'
+               ORDER BY id DESC LIMIT 1""",
+        ).fetchone()
+        conn.close()
+        if row is None:
+            return None
+        result = dict(row)
+        if result.get("tickers"):
+            result["tickers"] = json.loads(result["tickers"])
+        return result
+    except sqlite3.Error as exc:
+        log.error("get_interrupted_backtest_run failed: %s", exc)
+        return None
+
+
+def cancel_stale_backtest_runs(*, db_path: Path | None = None) -> int:
+    """Mark all 'running' backtest_runs as 'interrupted'. Returns count."""
+    try:
+        conn = _connect(db_path)
+        cur = conn.execute(
+            """UPDATE backtest_runs
+               SET status = 'interrupted', finished_ts = ?
+               WHERE status = 'running'""",
+            (_utcnow(),),
+        )
+        conn.commit()
+        count = cur.rowcount
+        conn.close()
+        return count
+    except sqlite3.Error as exc:
+        log.error("cancel_stale_backtest_runs failed: %s", exc)
+        return 0
+
+
+# ---------------------------------------------------------------------------
 # Self-test
 # ---------------------------------------------------------------------------
 

@@ -17,7 +17,7 @@ import math
 import sys
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
@@ -408,6 +408,28 @@ def evaluate_targets(metrics: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Progress callback helpers
+# ---------------------------------------------------------------------------
+
+# Type alias for the optional progress callback
+OnProgressCallback = Callable[[dict[str, Any]], None]
+
+
+def _compute_unrealized_pnl(
+    positions: dict[str, BacktestPosition], trade_date: str,
+) -> float:
+    """Sum unrealized P&L across all open positions."""
+    total = 0.0
+    for pos in positions.values():
+        price = _get_close_price(pos.ticker, trade_date) or pos.entry_price
+        if pos.direction == "BUY":
+            total += (price - pos.entry_price) * pos.shares
+        else:
+            total += (pos.entry_price - price) * pos.shares
+    return total
+
+
+# ---------------------------------------------------------------------------
 # Main backtest loop
 # ---------------------------------------------------------------------------
 
@@ -422,6 +444,7 @@ def run_backtest(
     start_override: str | None = None,
     end_override: str | None = None,
     long_only: bool | None = None,
+    on_progress: OnProgressCallback | None = None,
 ) -> dict:
     """Run a full backtest over a historical date range.
 
@@ -462,10 +485,27 @@ def run_backtest(
     if pipeline_fn is None:
         pipeline_fn = process_single_ticker
 
+    # -- Progress callback helper (safe: never kills backtest) --
+    def _emit(event: dict[str, Any]) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(event)
+            except Exception:
+                log.debug("on_progress callback error", exc_info=True)
+
     log.info(
         "Starting backtest: split=%s, %s to %s (%d days), capital=$%s",
         split, start_date, end_date, len(trading_days), f"{starting_capital:,.0f}",
     )
+
+    _emit({
+        "type": "backtest_started",
+        "total_days": len(trading_days),
+        "start_date": start_date,
+        "end_date": end_date,
+        "starting_capital": starting_capital,
+        "tickers": tickers,
+    })
 
     portfolio = PortfolioState(
         total_value=starting_capital,
@@ -493,6 +533,19 @@ def run_backtest(
         # Accumulate realized P&L from trades closed this day
         for t in trades_log[trades_before:]:
             realized_pnl_running += t["net_pnl"]
+            _emit({
+                "type": "trade_closed",
+                "date": trade_date,
+                "ticker": t["ticker"],
+                "direction": t["direction"],
+                "entry_price": t["entry_price"],
+                "exit_price": t["exit_price"],
+                "shares": t["shares"],
+                "net_pnl": round(t["net_pnl"], 2),
+                "pnl_pct": round(t["pnl_pct"], 4),
+                "exit_reason": t["exit_reason"],
+                "days_held": t["days_held"],
+            })
 
         # --- 2. Revalue portfolio ---
         _revalue_portfolio(trade_date, positions, portfolio)
@@ -552,23 +605,28 @@ def run_backtest(
                             decision["decision"], ticker,
                             risk["approved_shares"], entry_price,
                         )
+                        _emit({
+                            "type": "trade_opened",
+                            "date": trade_date,
+                            "ticker": ticker,
+                            "direction": decision["decision"],
+                            "entry_price": entry_price,
+                            "shares": risk["approved_shares"],
+                            "stop_price": risk["stop_price"],
+                            "hold_days_target": decision.get("hold_days", 5),
+                        })
 
             except Exception as exc:
                 log.debug("Skipping %s on %s: %s", ticker, trade_date, exc)
 
         # --- 6. Record daily equity and portfolio snapshot ---
         _revalue_portfolio(trade_date, positions, portfolio)
-        equity_curve.append({"date": trade_date, "value": round(portfolio.total_value, 2)})
+        equity_point = {"date": trade_date, "value": round(portfolio.total_value, 2)}
+        equity_curve.append(equity_point)
+
+        unrealized_pnl = _compute_unrealized_pnl(positions, trade_date)
 
         if _db_path is not None:
-            # Compute unrealized P&L for the snapshot
-            unrealized_pnl = 0.0
-            for pos in positions.values():
-                price = _get_close_price(pos.ticker, trade_date) or pos.entry_price
-                if pos.direction == "BUY":
-                    unrealized_pnl += (price - pos.entry_price) * pos.shares
-                else:
-                    unrealized_pnl += (pos.entry_price - price) * pos.shares
             drawdown = (
                 (portfolio.total_value - portfolio.peak_value) / portfolio.peak_value
                 if portfolio.peak_value > 0 else 0.0
@@ -585,6 +643,33 @@ def run_backtest(
                 commission_paid=round(total_commission, 2),
                 db_path=_db_path,
             )
+
+        # Emit day_complete progress event
+        _emit({
+            "type": "day_complete",
+            "day_index": day_idx,
+            "total_days": len(trading_days),
+            "date": trade_date,
+            "portfolio_value": round(portfolio.total_value, 2),
+            "cash": round(portfolio.cash, 2),
+            "realized_pnl": round(realized_pnl_running, 2),
+            "unrealized_pnl": round(unrealized_pnl, 2),
+            "total_pnl": round(realized_pnl_running + unrealized_pnl, 2),
+            "open_positions": [
+                {
+                    "ticker": p.ticker,
+                    "direction": p.direction,
+                    "entry_price": p.entry_price,
+                    "shares": p.shares,
+                    "entry_date": p.entry_date,
+                    "days_held": p.days_held,
+                    "current_price": _get_close_price(p.ticker, trade_date) or p.entry_price,
+                }
+                for p in positions.values()
+            ],
+            "equity_point": equity_point,
+            "total_trades": len(trades_log),
+        })
 
         if (day_idx + 1) % 50 == 0:
             log.info(
@@ -612,6 +697,16 @@ def run_backtest(
     targets = evaluate_targets(metrics)
 
     log.info("Backtest complete: %s", _format_summary(metrics, targets))
+
+    _emit({
+        "type": "backtest_complete",
+        "metrics": metrics,
+        "targets": targets,
+        "total_trades": len(trades_log),
+        "days_processed": len(trading_days),
+        "starting_capital": starting_capital,
+        "ending_value": metrics.get("ending_value", portfolio.total_value),
+    })
 
     return {
         "split": split,
