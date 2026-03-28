@@ -71,8 +71,8 @@ class Trader(AnalystAgent):
         )
 
         parsed = self._parse_json_and_flag(response.raw_text, response.agent_call_id)
-        log.warning("TRADER RAW RESPONSE: %s", response.raw_text[:500])
-        log.warning("TRADER PARSED DICT: %s", parsed)
+        log.debug("TRADER RAW RESPONSE: %s", response.raw_text[:500])
+        log.debug("TRADER PARSED DICT: %s", parsed)
 
         default_conf = 0.5 if parsed else 0.0
         decision = self._validate_decision(parsed.get("decision", "HOLD"))

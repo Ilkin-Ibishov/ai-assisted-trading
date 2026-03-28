@@ -64,7 +64,7 @@ class TechnicalAnalyst(AnalystAgent):
             ohlcv_df = load_ohlcv(ticker)
 
         if ohlcv_df is None or ohlcv_df.empty:
-            log.warning("No OHLCV data for %s — returning neutral signal", ticker)
+            log.info("No OHLCV data for %s — returning neutral signal", ticker)
             return AnalystOutput(
                 signal=0, confidence=0.0,
                 summary="No price data available for technical analysis.",

@@ -139,7 +139,7 @@ def load_ohlcv(ticker: str) -> pd.DataFrame | None:
     """
     path = OHLCV_CACHE_DIR / f"{ticker}.parquet"
     if not path.exists():
-        log.warning("load_ohlcv: no cache for %s", ticker)
+        log.info("load_ohlcv: no cache for %s", ticker)
         return None
     try:
         df = pd.read_parquet(path, engine="pyarrow")
@@ -657,7 +657,7 @@ def get_daily_snapshot(ticker: str, trade_date) -> dict:
 
     df = load_ohlcv(ticker)
     if df is None or df.empty:
-        log.warning("get_daily_snapshot: no OHLCV data for %s", ticker)
+        log.info("get_daily_snapshot: no OHLCV data for %s", ticker)
         return {"ticker": ticker, "trade_date": trade_date, "ohlcv_today": None,
                 "ohlcv_5d": [], "ohlcv_20d": [], "news": []}
 
