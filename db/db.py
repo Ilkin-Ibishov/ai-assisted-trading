@@ -112,6 +112,16 @@ def _utcnow() -> str:
 # Initialisation
 # ---------------------------------------------------------------------------
 
+def _apply_migrations(conn: sqlite3.Connection, migrations: list[str]) -> None:
+    """Apply a list of ALTER TABLE statements, ignoring 'duplicate column' errors."""
+    for sql in migrations:
+        try:
+            conn.execute(sql)
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # column already exists — safe to ignore
+
+
 def init_db(db_path: Path | None = None) -> None:
     """Create all tables if they do not already exist.
 
@@ -126,24 +136,44 @@ def init_db(db_path: Path | None = None) -> None:
         conn.executescript(schema_sql)
 
         # ----- Column migrations (safe on fresh + existing DBs) -----
-        _migrations = [
+        _apply_migrations(conn, [
             "ALTER TABLE agent_calls ADD COLUMN parse_failed INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE portfolio_snapshots ADD COLUMN starting_capital REAL",
             "ALTER TABLE portfolio_snapshots ADD COLUMN realized_pnl REAL",
             "ALTER TABLE portfolio_snapshots ADD COLUMN unrealized_pnl REAL",
             "ALTER TABLE portfolio_snapshots ADD COLUMN commission_paid REAL",
-        ]
-        for _sql in _migrations:
-            try:
-                conn.execute(_sql)
-                conn.commit()
-            except sqlite3.OperationalError:
-                pass  # column already exists — safe to ignore
+        ])
 
         conn.close()
         log.info("Database initialised at %s", path)
     except (sqlite3.Error, OSError) as exc:
         log.error("Failed to initialise database at %s: %s", path, exc)
+
+
+def init_backtest_db(db_path: Path) -> None:
+    """Initialise the backtest-specific SQLite database.
+
+    Calls :func:`init_db` to create the standard schema, then applies
+    backtest-only column migrations that add ``backtest_run_id`` FK columns
+    to every table that needs per-run isolation.  Safe to call on every
+    backtest startup — all ALTER TABLE statements are idempotent.
+    """
+    init_db(db_path)
+    try:
+        conn = _connect(db_path)
+        _apply_migrations(conn, [
+            "ALTER TABLE agent_calls        ADD COLUMN backtest_run_id INTEGER REFERENCES backtest_runs(id)",
+            "ALTER TABLE agent_signals      ADD COLUMN backtest_run_id INTEGER REFERENCES backtest_runs(id)",
+            "ALTER TABLE researcher_outputs ADD COLUMN backtest_run_id INTEGER REFERENCES backtest_runs(id)",
+            "ALTER TABLE trader_decisions   ADD COLUMN backtest_run_id INTEGER REFERENCES backtest_runs(id)",
+            "ALTER TABLE trades             ADD COLUMN backtest_run_id INTEGER REFERENCES backtest_runs(id)",
+            "ALTER TABLE positions          ADD COLUMN backtest_run_id INTEGER REFERENCES backtest_runs(id)",
+            "ALTER TABLE portfolio_snapshots ADD COLUMN backtest_run_id INTEGER REFERENCES backtest_runs(id)",
+        ])
+        conn.close()
+        log.info("Backtest database initialised at %s", db_path)
+    except (sqlite3.Error, OSError) as exc:
+        log.error("Failed to initialise backtest database at %s: %s", db_path, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -166,29 +196,41 @@ def insert_agent_call(
     parsed_output: str,
     *,
     parse_failed: bool = False,
+    backtest_run_id: int | None = None,
     db_path: Path | None = None,
 ) -> int:
     """Insert a row into agent_calls and return the new row id."""
     try:
         conn = _connect(db_path)
-        cur = conn.execute(
-            """INSERT INTO agent_calls
-               (ts, agent, model, prompt_version, ticker, trade_date,
-                input_tokens, output_tokens, latency_ms, cost_usd,
-                raw_prompt, raw_response, parsed_output, parse_failed)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                _utcnow(), agent, model, prompt_version, ticker, trade_date,
-                int(input_tokens) if input_tokens is not None else None, 
-                int(output_tokens) if output_tokens is not None else None, 
-                int(latency_ms) if latency_ms is not None else None, 
-                float(cost_usd) if cost_usd is not None else None,
-                str(raw_prompt) if raw_prompt is not None else None, 
-                str(raw_response) if raw_response is not None else None, 
-                str(parsed_output) if parsed_output is not None else None,
-                1 if parse_failed else 0,
-            ),
+        base_vals = (
+            _utcnow(), agent, model, prompt_version, ticker, trade_date,
+            int(input_tokens) if input_tokens is not None else None,
+            int(output_tokens) if output_tokens is not None else None,
+            int(latency_ms) if latency_ms is not None else None,
+            float(cost_usd) if cost_usd is not None else None,
+            str(raw_prompt) if raw_prompt is not None else None,
+            str(raw_response) if raw_response is not None else None,
+            str(parsed_output) if parsed_output is not None else None,
+            1 if parse_failed else 0,
         )
+        if backtest_run_id is not None:
+            cur = conn.execute(
+                """INSERT INTO agent_calls
+                   (ts, agent, model, prompt_version, ticker, trade_date,
+                    input_tokens, output_tokens, latency_ms, cost_usd,
+                    raw_prompt, raw_response, parsed_output, parse_failed, backtest_run_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals + (backtest_run_id,),
+            )
+        else:
+            cur = conn.execute(
+                """INSERT INTO agent_calls
+                   (ts, agent, model, prompt_version, ticker, trade_date,
+                    input_tokens, output_tokens, latency_ms, cost_usd,
+                    raw_prompt, raw_response, parsed_output, parse_failed)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals,
+            )
         conn.commit()
         row_id = cur.lastrowid
         conn.close()
@@ -287,24 +329,35 @@ def insert_agent_signal(
     prompt_version: str,
     agent_call_id: int,
     *,
+    backtest_run_id: int | None = None,
     db_path: Path | None = None,
 ) -> int:
     """Insert a row into agent_signals and return the new row id."""
     try:
         conn = _connect(db_path)
-        cur = conn.execute(
-            """INSERT INTO agent_signals
-               (ts, agent, ticker, trade_date, signal, confidence,
-                summary, key_fact, reasoning, prompt_version, agent_call_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                _utcnow(), agent, ticker, trade_date, int(signal), float(confidence),
-                str(summary) if summary is not None else None,
-                str(key_fact) if key_fact is not None else None,
-                str(reasoning) if reasoning is not None else None,
-                prompt_version, agent_call_id,
-            ),
+        base_vals = (
+            _utcnow(), agent, ticker, trade_date, int(signal), float(confidence),
+            str(summary) if summary is not None else None,
+            str(key_fact) if key_fact is not None else None,
+            str(reasoning) if reasoning is not None else None,
+            prompt_version, agent_call_id,
         )
+        if backtest_run_id is not None:
+            cur = conn.execute(
+                """INSERT INTO agent_signals
+                   (ts, agent, ticker, trade_date, signal, confidence,
+                    summary, key_fact, reasoning, prompt_version, agent_call_id, backtest_run_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals + (backtest_run_id,),
+            )
+        else:
+            cur = conn.execute(
+                """INSERT INTO agent_signals
+                   (ts, agent, ticker, trade_date, signal, confidence,
+                    summary, key_fact, reasoning, prompt_version, agent_call_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals,
+            )
         conn.commit()
         row_id = cur.lastrowid
         conn.close()
@@ -330,27 +383,39 @@ def insert_researcher_output(
     prompt_version: str,
     agent_call_id: int,
     *,
+    backtest_run_id: int | None = None,
     db_path: Path | None = None,
 ) -> int:
     """Insert a row into researcher_outputs and return the new row id."""
     try:
         conn = _connect(db_path)
-        cur = conn.execute(
-            """INSERT INTO researcher_outputs
-               (ts, side, ticker, trade_date, conviction, thesis,
-                reasoning, key_catalyst, rebuttal, suggested_hold_days,
-                prompt_version, agent_call_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                _utcnow(), side, ticker, trade_date, int(conviction),
-                str(thesis) if thesis is not None else None,
-                str(reasoning) if reasoning is not None else None,
-                str(key_catalyst) if key_catalyst is not None else None,
-                str(rebuttal) if rebuttal is not None else None,
-                int(suggested_hold_days),
-                prompt_version, agent_call_id,
-            ),
+        base_vals = (
+            _utcnow(), side, ticker, trade_date, int(conviction),
+            str(thesis) if thesis is not None else None,
+            str(reasoning) if reasoning is not None else None,
+            str(key_catalyst) if key_catalyst is not None else None,
+            str(rebuttal) if rebuttal is not None else None,
+            int(suggested_hold_days),
+            prompt_version, agent_call_id,
         )
+        if backtest_run_id is not None:
+            cur = conn.execute(
+                """INSERT INTO researcher_outputs
+                   (ts, side, ticker, trade_date, conviction, thesis,
+                    reasoning, key_catalyst, rebuttal, suggested_hold_days,
+                    prompt_version, agent_call_id, backtest_run_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals + (backtest_run_id,),
+            )
+        else:
+            cur = conn.execute(
+                """INSERT INTO researcher_outputs
+                   (ts, side, ticker, trade_date, conviction, thesis,
+                    reasoning, key_catalyst, rebuttal, suggested_hold_days,
+                    prompt_version, agent_call_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals,
+            )
         conn.commit()
         row_id = cur.lastrowid
         conn.close()
@@ -377,25 +442,37 @@ def insert_trader_decision(
     prompt_version: str,
     agent_call_id: int,
     *,
+    backtest_run_id: int | None = None,
     db_path: Path | None = None,
 ) -> int:
     """Insert a row into trader_decisions and return the new row id."""
     try:
         conn = _connect(db_path)
-        cur = conn.execute(
-            """INSERT INTO trader_decisions
-               (ts, ticker, trade_date, decision, confidence,
-                primary_reason, hold_days, reasoning, market_regime,
-                bull_conviction, bear_conviction, prompt_version, agent_call_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                _utcnow(), str(ticker), str(trade_date), str(decision), float(confidence),
-                str(primary_reason) if primary_reason is not None else None,
-                int(hold_days), str(reasoning) if reasoning is not None else None,
-                str(market_regime), int(bull_conviction), int(bear_conviction),
-                str(prompt_version), int(agent_call_id) if agent_call_id is not None else None,
-            ),
+        base_vals = (
+            _utcnow(), str(ticker), str(trade_date), str(decision), float(confidence),
+            str(primary_reason) if primary_reason is not None else None,
+            int(hold_days), str(reasoning) if reasoning is not None else None,
+            str(market_regime), int(bull_conviction), int(bear_conviction),
+            str(prompt_version), int(agent_call_id) if agent_call_id is not None else None,
         )
+        if backtest_run_id is not None:
+            cur = conn.execute(
+                """INSERT INTO trader_decisions
+                   (ts, ticker, trade_date, decision, confidence,
+                    primary_reason, hold_days, reasoning, market_regime,
+                    bull_conviction, bear_conviction, prompt_version, agent_call_id, backtest_run_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals + (backtest_run_id,),
+            )
+        else:
+            cur = conn.execute(
+                """INSERT INTO trader_decisions
+                   (ts, ticker, trade_date, decision, confidence,
+                    primary_reason, hold_days, reasoning, market_regime,
+                    bull_conviction, bear_conviction, prompt_version, agent_call_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals,
+            )
         conn.commit()
         row_id = cur.lastrowid
         conn.close()
@@ -421,6 +498,7 @@ def open_trade(
     trader_decision_id: int,
     alpaca_order_id: str,
     *,
+    backtest_run_id: int | None = None,
     db_path: Path | None = None,
 ) -> int:
     """Record a new trade and its corresponding open position.
@@ -432,29 +510,46 @@ def open_trade(
     conn = None
     try:
         conn = _connect(db_path)
-        cur = conn.execute(
-            """INSERT INTO trades
-               (ticker, direction, status, entry_ts, entry_price, shares,
-                hold_days_target, trader_decision_id, alpaca_order_id)
-               VALUES (?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)""",
-            (
-                ticker, direction, now, entry_price, shares,
-                hold_days_target, trader_decision_id, alpaca_order_id,
-            ),
-        )
+        trade_base = (ticker, direction, now, entry_price, shares, hold_days_target, trader_decision_id, alpaca_order_id)
+        if backtest_run_id is not None:
+            cur = conn.execute(
+                """INSERT INTO trades
+                   (ticker, direction, status, entry_ts, entry_price, shares,
+                    hold_days_target, trader_decision_id, alpaca_order_id, backtest_run_id)
+                   VALUES (?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?)""",
+                trade_base + (backtest_run_id,),
+            )
+        else:
+            cur = conn.execute(
+                """INSERT INTO trades
+                   (ticker, direction, status, entry_ts, entry_price, shares,
+                    hold_days_target, trader_decision_id, alpaca_order_id)
+                   VALUES (?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)""",
+                trade_base,
+            )
         trade_id = cur.lastrowid
 
         target_exit_date = (
             datetime.now(timezone.utc) + timedelta(days=hold_days_target)
         ).strftime("%Y-%m-%d")
 
-        conn.execute(
-            """INSERT OR REPLACE INTO positions
-               (ticker, entry_ts, entry_price, shares, stop_price,
-                target_exit_date, trade_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (ticker, now, entry_price, shares, stop_price, target_exit_date, trade_id),
-        )
+        pos_base = (ticker, now, entry_price, shares, stop_price, target_exit_date, trade_id)
+        if backtest_run_id is not None:
+            conn.execute(
+                """INSERT OR REPLACE INTO positions
+                   (ticker, entry_ts, entry_price, shares, stop_price,
+                    target_exit_date, trade_id, backtest_run_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                pos_base + (backtest_run_id,),
+            )
+        else:
+            conn.execute(
+                """INSERT OR REPLACE INTO positions
+                   (ticker, entry_ts, entry_price, shares, stop_price,
+                    target_exit_date, trade_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                pos_base,
+            )
         conn.commit()
         conn.close()
         return trade_id  # type: ignore[return-value]
@@ -516,11 +611,25 @@ def close_trade(
 # Query helpers
 # ---------------------------------------------------------------------------
 
-def get_open_positions(*, db_path: Path | None = None) -> list[dict]:
-    """Return all currently open positions as a list of dicts."""
+def get_open_positions(
+    *,
+    run_id: int | None = None,
+    db_path: Path | None = None,
+) -> list[dict]:
+    """Return all currently open positions as a list of dicts.
+
+    When *run_id* is provided (backtest mode) only positions belonging to
+    that backtest run are returned.
+    """
     try:
         conn = _connect(db_path)
-        rows = conn.execute("SELECT * FROM positions ORDER BY ticker").fetchall()
+        if run_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM positions WHERE backtest_run_id = ? ORDER BY ticker",
+                (run_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM positions ORDER BY ticker").fetchall()
         conn.close()
         return [dict(r) for r in rows]
     except sqlite3.Error as exc:
@@ -532,12 +641,24 @@ def get_trade_history(
     ticker: str | None = None,
     limit: int = 100,
     *,
+    run_id: int | None = None,
     db_path: Path | None = None,
 ) -> list[dict]:
-    """Return recent trades, optionally filtered by ticker."""
+    """Return recent trades, optionally filtered by ticker and/or backtest run."""
     try:
         conn = _connect(db_path)
-        if ticker:
+        if run_id is not None:
+            if ticker:
+                rows = conn.execute(
+                    "SELECT * FROM trades WHERE ticker = ? AND backtest_run_id = ? ORDER BY id DESC LIMIT ?",
+                    (ticker, run_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM trades WHERE backtest_run_id = ? ORDER BY id DESC LIMIT ?",
+                    (run_id, limit),
+                ).fetchall()
+        elif ticker:
             rows = conn.execute(
                 "SELECT * FROM trades WHERE ticker = ? ORDER BY id DESC LIMIT ?",
                 (ticker, limit),
@@ -609,18 +730,26 @@ def get_agent_performance(
 def get_today_signals(
     trade_date: str,
     *,
+    run_id: int | None = None,
     db_path: Path | None = None,
 ) -> list[dict]:
     """Return all agent_signals rows for the given trade_date.
 
     One row per ticker per agent.  Used by the dashboard /api/universe route.
+    When *run_id* is provided (backtest mode) only signals from that run are returned.
     """
     try:
         conn = _connect(db_path)
-        rows = conn.execute(
-            "SELECT * FROM agent_signals WHERE trade_date = ? ORDER BY ticker, agent",
-            (trade_date,),
-        ).fetchall()
+        if run_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM agent_signals WHERE trade_date = ? AND backtest_run_id = ? ORDER BY ticker, agent",
+                (trade_date, run_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM agent_signals WHERE trade_date = ? ORDER BY ticker, agent",
+                (trade_date,),
+            ).fetchall()
         conn.close()
         return [dict(r) for r in rows]
     except sqlite3.Error as exc:
@@ -632,11 +761,13 @@ def get_ticker_detail(
     ticker: str,
     trade_date: str,
     *,
+    run_id: int | None = None,
     db_path: Path | None = None,
 ) -> dict:
     """Return analyst signals, researcher outputs, and trader decision for one ticker.
 
     All results are filtered to *trade_date*.  Used by /api/ticker/{ticker}.
+    When *run_id* is provided (backtest mode) only data from that run is returned.
 
     Returns::
 
@@ -650,20 +781,32 @@ def get_ticker_detail(
     try:
         conn = _connect(db_path)
 
-        sig_rows = conn.execute(
-            "SELECT * FROM agent_signals WHERE ticker = ? AND trade_date = ? ORDER BY agent",
-            (ticker, trade_date),
-        ).fetchall()
-
-        res_rows = conn.execute(
-            "SELECT * FROM researcher_outputs WHERE ticker = ? AND trade_date = ? ORDER BY side",
-            (ticker, trade_date),
-        ).fetchall()
-
-        dec_row = conn.execute(
-            "SELECT * FROM trader_decisions WHERE ticker = ? AND trade_date = ? ORDER BY id DESC LIMIT 1",
-            (ticker, trade_date),
-        ).fetchone()
+        if run_id is not None:
+            sig_rows = conn.execute(
+                "SELECT * FROM agent_signals WHERE ticker = ? AND trade_date = ? AND backtest_run_id = ? ORDER BY agent",
+                (ticker, trade_date, run_id),
+            ).fetchall()
+            res_rows = conn.execute(
+                "SELECT * FROM researcher_outputs WHERE ticker = ? AND trade_date = ? AND backtest_run_id = ? ORDER BY side",
+                (ticker, trade_date, run_id),
+            ).fetchall()
+            dec_row = conn.execute(
+                "SELECT * FROM trader_decisions WHERE ticker = ? AND trade_date = ? AND backtest_run_id = ? ORDER BY id DESC LIMIT 1",
+                (ticker, trade_date, run_id),
+            ).fetchone()
+        else:
+            sig_rows = conn.execute(
+                "SELECT * FROM agent_signals WHERE ticker = ? AND trade_date = ? ORDER BY agent",
+                (ticker, trade_date),
+            ).fetchall()
+            res_rows = conn.execute(
+                "SELECT * FROM researcher_outputs WHERE ticker = ? AND trade_date = ? ORDER BY side",
+                (ticker, trade_date),
+            ).fetchall()
+            dec_row = conn.execute(
+                "SELECT * FROM trader_decisions WHERE ticker = ? AND trade_date = ? ORDER BY id DESC LIMIT 1",
+                (ticker, trade_date),
+            ).fetchone()
 
         conn.close()
         return {
@@ -750,35 +893,60 @@ def insert_portfolio_snapshot(
     realized_pnl: float | None = None,
     unrealized_pnl: float | None = None,
     commission_paid: float | None = None,
+    backtest_run_id: int | None = None,
     db_path: Path | None = None,
 ) -> None:
     """Record an end-of-day portfolio snapshot."""
     try:
         conn = _connect(db_path)
-        conn.execute(
-            """INSERT INTO portfolio_snapshots
-               (ts, total_value_usd, cash_usd, invested_usd,
-                drawdown_pct, open_positions,
-                starting_capital, realized_pnl, unrealized_pnl, commission_paid)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                _utcnow(), total_value, cash, invested, drawdown_pct, open_positions,
-                starting_capital, realized_pnl, unrealized_pnl, commission_paid,
-            ),
+        base_vals = (
+            _utcnow(), total_value, cash, invested, drawdown_pct, open_positions,
+            starting_capital, realized_pnl, unrealized_pnl, commission_paid,
         )
+        if backtest_run_id is not None:
+            conn.execute(
+                """INSERT INTO portfolio_snapshots
+                   (ts, total_value_usd, cash_usd, invested_usd,
+                    drawdown_pct, open_positions,
+                    starting_capital, realized_pnl, unrealized_pnl, commission_paid, backtest_run_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals + (backtest_run_id,),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO portfolio_snapshots
+                   (ts, total_value_usd, cash_usd, invested_usd,
+                    drawdown_pct, open_positions,
+                    starting_capital, realized_pnl, unrealized_pnl, commission_paid)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                base_vals,
+            )
         conn.commit()
         conn.close()
     except sqlite3.Error as exc:
         log.error("insert_portfolio_snapshot failed: %s", exc)
 
 
-def get_latest_snapshot(*, db_path: Path | None = None) -> dict | None:
-    """Return the most recent portfolio snapshot, or None if no snapshots exist."""
+def get_latest_snapshot(
+    *,
+    run_id: int | None = None,
+    db_path: Path | None = None,
+) -> dict | None:
+    """Return the most recent portfolio snapshot, or None if no snapshots exist.
+
+    When *run_id* is provided (backtest mode) only snapshots from that run are considered.
+    """
     try:
         conn = _connect(db_path)
-        row = conn.execute(
-            "SELECT * FROM portfolio_snapshots ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+        if run_id is not None:
+            row = conn.execute(
+                "SELECT * FROM portfolio_snapshots WHERE backtest_run_id = ? ORDER BY id DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM portfolio_snapshots ORDER BY id DESC LIMIT 1"
+            ).fetchone()
         conn.close()
         return dict(row) if row else None
     except sqlite3.Error as exc:
@@ -1135,6 +1303,33 @@ def cancel_stale_backtest_runs(*, db_path: Path | None = None) -> int:
     except sqlite3.Error as exc:
         log.error("cancel_stale_backtest_runs failed: %s", exc)
         return 0
+
+
+def get_backtest_runs(*, db_path: Path | None = None) -> list[dict]:
+    """Return all backtest runs ordered newest-first.
+
+    Used by the dashboard ``/api/backtest/runs`` endpoint to populate the
+    run-selector dropdown in backtest mode.
+    """
+    try:
+        conn = _connect(db_path)
+        rows = conn.execute(
+            "SELECT * FROM backtest_runs ORDER BY started_ts DESC"
+        ).fetchall()
+        conn.close()
+        result = []
+        for row in rows:
+            r = dict(row)
+            if r.get("tickers"):
+                try:
+                    r["tickers"] = json.loads(r["tickers"])
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            result.append(r)
+        return result
+    except sqlite3.Error as exc:
+        log.error("get_backtest_runs failed: %s", exc)
+        return []
 
 
 # ---------------------------------------------------------------------------

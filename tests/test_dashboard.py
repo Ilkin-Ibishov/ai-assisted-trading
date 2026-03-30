@@ -89,9 +89,12 @@ def _isolate_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Point all DB access to a fresh temp database for every test."""
     db_path = tmp_path / "test.db"
     monkeypatch.setenv("DB_PATH", str(db_path))
-    # Re-import to pick up the env var (db.py reads it at module level)
+    # Patch both the source module and the local binding copied into main.py
+    # (main.py does `from db.db import _DEFAULT_DB_PATH`, creating a local copy)
     import db.db as _db
     _db._DEFAULT_DB_PATH = db_path
+    import dashboard.main as _main
+    _main._DEFAULT_DB_PATH = db_path
     init_db(db_path)
     return db_path
 
@@ -393,3 +396,131 @@ class TestSmokeExistingEndpoints:
             json={"reason": "test"},
         )
         assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# 7. Mode-aware log tests
+# ---------------------------------------------------------------------------
+
+
+class TestLogsModeAware:
+    def test_mode_paper_default(
+        self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """No mode param → reads paper log dir, returns mode='paper'."""
+        log_dir = tmp_path / "logs"
+        log_dir.mkdir()
+        monkeypatch.setenv("LOG_DIR", str(log_dir))
+
+        log_file = log_dir / "2025-06-15.json"
+        log_file.write_text('{"agent": "news", "ticker": "AAPL"}\n', encoding="utf-8")
+
+        resp = client.get("/api/logs?date=2025-06-15")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["mode"] == "paper"
+        assert data["count"] == 1
+
+    def test_mode_backtest_reads_backtest_log(
+        self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """?mode=backtest reads from the backtest log directory."""
+        bt_log_dir = tmp_path / "bt_logs"
+        bt_log_dir.mkdir()
+        monkeypatch.setenv("BACKTEST_LOG_DIR", str(bt_log_dir))
+
+        paper_log_dir = tmp_path / "logs"
+        paper_log_dir.mkdir()
+        monkeypatch.setenv("LOG_DIR", str(paper_log_dir))
+
+        # Only write entry in the backtest log dir
+        bt_log_file = bt_log_dir / "2025-06-15.json"
+        bt_log_file.write_text('{"event": "backtest_run", "ticker": "AAPL"}\n', encoding="utf-8")
+
+        resp = client.get("/api/logs?date=2025-06-15&mode=backtest")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["mode"] == "backtest"
+        assert data["count"] == 1
+        assert data["entries"][0]["event"] == "backtest_run"
+
+        # Paper log dir has no file for this date → paper mode returns 0 entries
+        resp_paper = client.get("/api/logs?date=2025-06-15&mode=paper")
+        assert resp_paper.status_code == 200
+        assert resp_paper.json()["count"] == 0
+
+    def test_invalid_mode_returns_400(self, client: TestClient) -> None:
+        """?mode=live is not valid — must return HTTP 400."""
+        resp = client.get("/api/logs?mode=live")
+        assert resp.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# 8. Mode guards — approve/reject blocked in backtest mode
+# ---------------------------------------------------------------------------
+
+
+class TestModeGuards:
+    def test_approve_blocked_in_backtest_mode(self, client: TestClient) -> None:
+        """POST /api/approve/{id}?mode=backtest must return 403."""
+        resp = client.post("/api/approve/1?mode=backtest")
+        assert resp.status_code == 403
+
+    def test_reject_blocked_in_backtest_mode(self, client: TestClient) -> None:
+        """POST /api/reject/{id}?mode=backtest must return 403."""
+        resp = client.post("/api/reject/1?mode=backtest", json={"reason": "test"})
+        assert resp.status_code == 403
+
+    def test_approve_allowed_in_paper_mode(self, client: TestClient) -> None:
+        """POST /api/approve/{id}?mode=paper passes the guard → 404 (no such trade)."""
+        resp = client.post("/api/approve/9999?mode=paper")
+        assert resp.status_code == 404  # guard passed, trade just doesn't exist
+
+
+# ---------------------------------------------------------------------------
+# 9. Mode-aware data endpoints + backtest runs
+# ---------------------------------------------------------------------------
+
+
+class TestModeAwareEndpoints:
+    def test_universe_mode_paper(self, client: TestClient) -> None:
+        """/api/universe?mode=paper returns 200 with expected shape."""
+        resp = client.get("/api/universe?mode=paper")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "signals" in data
+
+    def test_universe_mode_backtest(
+        self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """/api/universe?mode=backtest returns 200 (empty backtest DB is fine)."""
+        bt_db = tmp_path / "backtest.db"
+        monkeypatch.setenv("BACKTEST_DB_PATH", str(bt_db))
+        from db.db import init_backtest_db
+        init_backtest_db(bt_db)
+
+        resp = client.get("/api/universe?mode=backtest")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "signals" in data
+        assert data["signals"] == []
+
+    def test_universe_invalid_mode(self, client: TestClient) -> None:
+        """/api/universe?mode=bad returns 400."""
+        resp = client.get("/api/universe?mode=bad")
+        assert resp.status_code == 400
+
+    def test_backtest_runs_endpoint(
+        self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """GET /api/backtest/runs returns 200 with a 'runs' list."""
+        bt_db = tmp_path / "backtest.db"
+        monkeypatch.setenv("BACKTEST_DB_PATH", str(bt_db))
+        from db.db import init_backtest_db
+        init_backtest_db(bt_db)
+
+        resp = client.get("/api/backtest/runs")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "runs" in data
+        assert isinstance(data["runs"], list)

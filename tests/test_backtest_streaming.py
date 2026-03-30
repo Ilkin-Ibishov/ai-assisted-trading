@@ -72,12 +72,22 @@ from dashboard.main import app, _backtest_status
 
 @pytest.fixture(autouse=True)
 def _isolate_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Point all DB access to a fresh temp database for every test."""
+    """Point all DB access to fresh temp databases for every test.
+
+    Both paper (DB_PATH) and backtest (BACKTEST_DB_PATH) are isolated so
+    _start_backtest() and get_interrupted_backtest_run() hit the same DB.
+    """
     db_path = tmp_path / "test.db"
+    bt_db_path = tmp_path / "test_backtest.db"
     monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setenv("BACKTEST_DB_PATH", str(bt_db_path))
     import db.db as _db
     _db._DEFAULT_DB_PATH = db_path
+    import dashboard.main as _main
+    _main._DEFAULT_DB_PATH = db_path
     init_db(db_path)
+    from db.db import init_backtest_db
+    init_backtest_db(bt_db_path)
     return db_path
 
 
@@ -209,8 +219,9 @@ class TestBacktestRunPersistence:
         from db.db import get_interrupted_backtest_run
         assert get_interrupted_backtest_run() is None
 
-    def test_start_backtest_persists_run(self, _isolate_db) -> None:
-        """_start_backtest() creates a DB record with correct params."""
+    def test_start_backtest_persists_run(self, _isolate_db, tmp_path) -> None:
+        """_start_backtest() creates a DB record in the backtest DB."""
+        import os
         from db.db import get_interrupted_backtest_run
         from dashboard.main import _start_backtest, BacktestRequest
 
@@ -221,7 +232,9 @@ class TestBacktestRunPersistence:
         run_id = _start_backtest(req)
         assert run_id is not None and run_id > 0
 
-        interrupted = get_interrupted_backtest_run()
+        # _start_backtest writes to BACKTEST_DB_PATH, not the paper DB
+        bt_db_path = Path(os.environ["BACKTEST_DB_PATH"])
+        interrupted = get_interrupted_backtest_run(db_path=bt_db_path)
         assert interrupted is not None
         assert interrupted["split"] == "validate"
         assert interrupted["starting_capital"] == 5000.0

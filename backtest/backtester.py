@@ -27,10 +27,12 @@ import pandas as pd
 
 from config.loader import load_config
 from db.db import (
-    init_db as db_init_db,
+    init_backtest_db as db_init_backtest_db,
     open_trade as db_open_trade,
     close_trade as db_close_trade,
     insert_portfolio_snapshot as db_insert_snapshot,
+    insert_backtest_run as db_insert_backtest_run,
+    finish_backtest_run as db_finish_backtest_run,
 )
 from pipeline.pipeline import load_ohlcv, _filter_ohlcv_before, get_daily_snapshot
 from pipeline.orchestrator import (
@@ -146,6 +148,7 @@ def _open_position(
     commission: float,
     *,
     trader_decision_id: int | None = None,
+    backtest_run_id: int | None = None,
     db_path: Path | None = None,
 ) -> float:
     """Open a new position, deduct cash, return commission paid."""
@@ -175,6 +178,7 @@ def _open_position(
             stop_price=stop_price,
             trader_decision_id=trader_decision_id,
             alpaca_order_id="",
+            backtest_run_id=backtest_run_id,
             db_path=db_path,
         )
         pos.trade_id = trade_id
@@ -445,6 +449,7 @@ def run_backtest(
     end_override: str | None = None,
     long_only: bool | None = None,
     on_progress: OnProgressCallback | None = None,
+    run_id: int | None = None,
 ) -> dict:
     """Run a full backtest over a historical date range.
 
@@ -459,6 +464,8 @@ def run_backtest(
         tickers_override: Subset of tickers to run (None = full universe).
         start_override: Override the split's start date (YYYY-MM-DD).
         end_override: Override the split's end date (YYYY-MM-DD).
+        run_id: Optional pre-created backtest_run_id (e.g. from the dashboard).
+            When provided, skip creating a new run record.
 
     Returns:
         Dict with keys: split, start_date, end_date, metrics, targets,
@@ -474,11 +481,28 @@ def run_backtest(
     if end_override:
         end_date = end_override
 
-    # Resolve DB path — None disables all DB writes (test mode / missing config)
-    _db_path_str = cfg.get("logging", {}).get("db_path")
+    # Resolve backtest DB path — uses dedicated backtest_db_path, falls back to db_path
+    _logging_cfg = cfg.get("logging", {})
+    _db_path_str = _logging_cfg.get("backtest_db_path") or _logging_cfg.get("db_path")
     _db_path: Path | None = Path(_db_path_str) if _db_path_str else None
     if _db_path is not None:
-        db_init_db(_db_path)
+        db_init_backtest_db(_db_path)
+
+    # Register this run in backtest_runs table so UI can list/select it.
+    # If caller passed a run_id (e.g. dashboard pre-created it), reuse it.
+    _run_id: int | None = run_id
+    if _run_id is None and _db_path is not None:
+        _run_id = db_insert_backtest_run(
+            split=split,
+            starting_capital=starting_capital,
+            tickers=tickers,
+            start_date=start_date,
+            end_date=end_date,
+            long_only=long_only,
+            db_path=_db_path,
+        )
+        if _run_id is not None and _run_id < 0:
+            _run_id = None
 
     trading_days = generate_trading_days(start_date, end_date)
 
@@ -571,6 +595,8 @@ def run_backtest(
                     agents = _create_agents()
                     for agent in agents.values():
                         agent._backtest_mode = True
+                        agent._db_path = _db_path
+                        agent._backtest_run_id = _run_id
                         if use_cache:
                             agent._use_cache = True
 
@@ -598,6 +624,7 @@ def run_backtest(
                             portfolio=portfolio,
                             commission=commission,
                             trader_decision_id=trader_decision_id,
+                            backtest_run_id=_run_id,
                             db_path=_db_path,
                         )
                         log.info(
@@ -641,6 +668,7 @@ def run_backtest(
                 realized_pnl=round(realized_pnl_running, 2),
                 unrealized_pnl=round(unrealized_pnl, 2),
                 commission_paid=round(total_commission, 2),
+                backtest_run_id=_run_id,
                 db_path=_db_path,
             )
 
@@ -697,6 +725,9 @@ def run_backtest(
     targets = evaluate_targets(metrics)
 
     log.info("Backtest complete: %s", _format_summary(metrics, targets))
+
+    if _db_path is not None and _run_id is not None:
+        db_finish_backtest_run(_run_id, status="completed", db_path=_db_path)
 
     _emit({
         "type": "backtest_complete",

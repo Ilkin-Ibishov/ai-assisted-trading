@@ -131,6 +131,9 @@ class AnalystAgent(ABC):
         self._cfg = load_config()
         self._use_cache: bool = False
         self._backtest_mode: bool = False
+        # Set by backtester to route DB writes to the backtest DB:
+        self._db_path: Path | None = None
+        self._backtest_run_id: int | None = None
 
     # -----------------------------------------------------------------------
     # LLM call with full logging
@@ -178,7 +181,7 @@ class AnalystAgent(ABC):
             cache_key = compute_cache_key(
                 self.agent_name, prompt_version, ticker, trade_date, user_prompt,
             )
-            cached = get_cached_response(cache_key)
+            cached = get_cached_response(cache_key, db_path=self._db_path)
             if cached is not None:
                 log.debug("Cache HIT: %s %s %s", self.agent_name, ticker, trade_date)
                 return self._build_cached_response(
@@ -186,9 +189,32 @@ class AnalystAgent(ABC):
                 )
 
         provider = get_provider(model)
-        result = provider.call(system_prompt, user_prompt, model, self._max_tokens(role))
+        try:
+            result = provider.call(system_prompt, user_prompt, model, self._max_tokens(role))
+        except Exception as exc:
+            append_to_daily_log({
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "event": "llm_call_failed",
+                "agent": self.agent_name,
+                "model": model,
+                "ticker": ticker,
+                "trade_date": trade_date,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            })
+            raise
 
         if not result.raw_text:
+            append_to_daily_log({
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "event": "llm_call_failed",
+                "agent": self.agent_name,
+                "model": model,
+                "ticker": ticker,
+                "trade_date": trade_date,
+                "error_type": "EmptyResponse",
+                "error": f"Provider returned empty response. Provider: {result.provider}, Model: {result.model}",
+            })
             raise RuntimeError(
                 f"LLM provider returned empty response for "
                 f"{self.agent_name} {ticker} {trade_date}. "
@@ -212,6 +238,7 @@ class AnalystAgent(ABC):
                 raw_response=raw_text,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                db_path=self._db_path,
             )
 
         agent_call_id = insert_agent_call(
@@ -227,6 +254,8 @@ class AnalystAgent(ABC):
             raw_prompt=user_prompt,
             raw_response=raw_text,
             parsed_output="",
+            backtest_run_id=self._backtest_run_id,
+            db_path=self._db_path,
         )
 
         append_to_daily_log({
@@ -280,6 +309,8 @@ class AnalystAgent(ABC):
             raw_prompt=user_prompt,
             raw_response=raw_text,
             parsed_output="from_cache=True",
+            backtest_run_id=self._backtest_run_id,
+            db_path=self._db_path,
         )
 
         append_to_daily_log({

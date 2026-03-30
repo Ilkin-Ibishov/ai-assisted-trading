@@ -128,6 +128,8 @@ execution:
   order_fill_poll_interval_sec: 0.25
 
 logging:
-  db_path:      "db/trading.db"
-  log_dir:      "logs"
-  level:        "INFO"
+  db_path:           "db/trading.db"
+  backtest_db_path:  "backtesting/trading.db"
+  log_dir:           "logs"
+  backtest_log_dir:  "backtesting/logs"
+  level:             "INFO"

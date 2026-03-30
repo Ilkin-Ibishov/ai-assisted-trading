@@ -30,9 +30,11 @@ if _PROJECT_ROOT not in sys.path:
 
 from config.loader import load_config
 from db.db import (
+    _DEFAULT_DB_PATH,
     cancel_stale_backtest_runs,
     expire_stale_pending_trades,
     finish_backtest_run,
+    get_backtest_runs,
     get_cost_summary,
     get_interrupted_backtest_run,
     get_latest_health_check,
@@ -44,6 +46,7 @@ from db.db import (
     get_trade_history,
     approve_pending_trade,
     init_db,
+    init_backtest_db,
     insert_backtest_run,
     reject_pending_trade,
 )
@@ -68,6 +71,13 @@ def on_startup() -> None:
     global _scheduler_thread
     init_db()
     log.info("Database initialised (startup)")
+    # Also initialise the backtest DB (idempotent; creates it if missing)
+    _backtest_db = _resolve_backtest_db_path()
+    try:
+        init_backtest_db(_backtest_db)
+        log.info("Backtest database initialised at %s", _backtest_db)
+    except Exception as exc:
+        log.warning("Backtest DB init failed (non-fatal): %s", exc)
 
     # Bootstrap OHLCV cache in background if empty (first deploy)
     _maybe_bootstrap_ohlcv()
@@ -108,13 +118,14 @@ def _maybe_restart_backtest() -> None:
     """Check for a backtest interrupted by a prior deploy/crash and restart it."""
     global _backtest_queue, _backtest_run_id
 
-    interrupted = get_interrupted_backtest_run()
+    _bt_db = _resolve_backtest_db_path()
+    interrupted = get_interrupted_backtest_run(db_path=_bt_db)
     if interrupted is None:
         return
 
     # Mark old run as interrupted, start a fresh one
     old_id = interrupted["id"]
-    cancel_stale_backtest_runs()
+    cancel_stale_backtest_runs(db_path=_bt_db)
     log.info("Found interrupted backtest run id=%d (split=%s) — restarting",
              old_id, interrupted["split"])
 
@@ -206,6 +217,7 @@ def _execute_backtest(req: BacktestRequest, run_id: int | None = None) -> None:
             except queue.Full:
                 pass  # drop event if queue is full (backpressure)
 
+    _bt_db_path = _resolve_backtest_db_path()
     try:
         result = run_backtest(
             split=req.split,
@@ -216,18 +228,20 @@ def _execute_backtest(req: BacktestRequest, run_id: int | None = None) -> None:
             end_override=req.end_date,
             long_only=req.long_only,
             on_progress=_on_progress,
+            run_id=run_id,
         )
         _backtest_status["result"] = result
         _backtest_status["error"] = None
+        # run_backtest calls finish_backtest_run internally; this is a safety fallback
         if run_id is not None:
-            finish_backtest_run(run_id, status="completed")
+            finish_backtest_run(run_id, status="completed", db_path=_bt_db_path)
     except Exception as exc:
         log.error("Backtest failed: %s", exc, exc_info=True)
         _backtest_status["result"] = None
         _backtest_status["error"] = str(exc)
         _on_progress({"type": "backtest_error", "error": str(exc)})
         if run_id is not None:
-            finish_backtest_run(run_id, status="failed", error=str(exc))
+            finish_backtest_run(run_id, status="failed", error=str(exc), db_path=_bt_db_path)
     finally:
         _backtest_status["running"] = False
         if progress_queue is not None:
@@ -235,15 +249,22 @@ def _execute_backtest(req: BacktestRequest, run_id: int | None = None) -> None:
 
 
 def _start_backtest(req: BacktestRequest) -> int | None:
-    """Record backtest run in DB and return the run_id."""
-    return insert_backtest_run(
+    """Record backtest run in backtest DB and return the run_id."""
+    db_path = _resolve_backtest_db_path()
+    try:
+        init_backtest_db(db_path)
+    except Exception as exc:
+        log.warning("init_backtest_db failed in _start_backtest: %s", exc)
+    run_id = insert_backtest_run(
         split=req.split,
         starting_capital=req.starting_capital,
         tickers=req.tickers,
         start_date=req.start_date,
         end_date=req.end_date,
         long_only=req.long_only,
+        db_path=db_path,
     )
+    return run_id if run_id and run_id > 0 else None
 
 
 @app.post("/api/backtest/run")
@@ -311,18 +332,31 @@ def api_backtest_status() -> dict:
     return _backtest_status
 
 
+@app.get("/api/backtest/runs")
+def api_backtest_runs() -> dict:
+    """Return all backtest runs (newest first) for the run-selector UI."""
+    db_path = _resolve_backtest_db_path()
+    runs = get_backtest_runs(db_path=db_path)
+    return {"runs": runs}
+
+
 # ---------------------------------------------------------------------------
 # GET /api/portfolio
 # ---------------------------------------------------------------------------
 
 
 @app.get("/api/portfolio")
-def api_portfolio() -> dict:
+def api_portfolio(
+    mode: str = Query(default="paper"),
+    run_id: Optional[int] = Query(default=None),
+) -> dict:
     """Return the latest portfolio snapshot (cash, equity, P&L, drawdown)."""
-    snap = get_latest_snapshot()
+    _validate_mode(mode)
+    db_path = _resolve_db_path_for_mode(mode)
+    snap = get_latest_snapshot(run_id=run_id, db_path=db_path)
     if not snap:
-        return {"snapshot": None}
-    return {"snapshot": snap}
+        return {"snapshot": None, "mode": mode}
+    return {"snapshot": snap, "mode": mode}
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +374,55 @@ def _resolve_log_dir() -> Path:
         return Path(cfg["logging"]["log_dir"])
     except Exception:
         return Path("logs")
+
+
+# ---------------------------------------------------------------------------
+# Mode helpers (paper vs backtest)
+# ---------------------------------------------------------------------------
+
+_VALID_MODES: frozenset[str] = frozenset({"paper", "backtest"})
+
+
+def _validate_mode(mode: str) -> None:
+    """Raise HTTP 400 if *mode* is not a recognised trading mode."""
+    if mode not in _VALID_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid mode '{mode}'. Must be 'paper' or 'backtest'.",
+        )
+
+
+def _resolve_backtest_db_path() -> Path:
+    """Return the configured backtest DB path."""
+    env = os.environ.get("BACKTEST_DB_PATH")
+    if env:
+        return Path(env)
+    try:
+        cfg = load_config()
+        return Path(cfg["logging"].get("backtest_db_path", "backtesting/trading.db"))
+    except Exception:
+        return Path("backtesting/trading.db")
+
+
+def _resolve_db_path_for_mode(mode: str) -> Path:
+    """Return the correct SQLite DB path for *mode*."""
+    if mode == "backtest":
+        return _resolve_backtest_db_path()
+    return _DEFAULT_DB_PATH
+
+
+def _resolve_log_dir_for_mode(mode: str) -> Path:
+    """Return the correct log directory for *mode*."""
+    if mode == "backtest":
+        env = os.environ.get("BACKTEST_LOG_DIR")
+        if env:
+            return Path(env)
+        try:
+            cfg = load_config()
+            return Path(cfg["logging"].get("backtest_log_dir", "backtesting/logs"))
+        except Exception:
+            return Path("backtesting/logs")
+    return _resolve_log_dir()
 
 
 def _tail_lines(filepath: Path, n: int) -> list[str]:
@@ -365,11 +448,13 @@ def _tail_lines(filepath: Path, n: int) -> list[str]:
 def api_logs(
     lines: int = Query(default=100, ge=1, le=500),
     date: Optional[str] = Query(default=None, description="YYYY-MM-DD; defaults to today"),
+    mode: str = Query(default="paper", description="'paper' or 'backtest'"),
 ) -> dict:
     """Return the last N JSON log entries from a daily log file."""
+    _validate_mode(mode)
     if date is None:
         date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    log_dir = _resolve_log_dir()
+    log_dir = _resolve_log_dir_for_mode(mode)
     log_file = log_dir / f"{date}.json"
 
     raw_lines = _tail_lines(log_file, lines)
@@ -383,7 +468,7 @@ def api_logs(
         except json.JSONDecodeError:
             entries.append({"raw": line})
 
-    return {"date": date, "count": len(entries), "entries": entries}
+    return {"date": date, "mode": mode, "count": len(entries), "entries": entries}
 
 
 # ---------------------------------------------------------------------------
@@ -412,12 +497,16 @@ def api_universe(
         default=None,
         description="YYYY-MM-DD; defaults to today UTC",
     ),
+    mode: str = Query(default="paper"),
+    run_id: Optional[int] = Query(default=None),
 ) -> dict:
     """Return today's agent signals for all tickers in the universe."""
+    _validate_mode(mode)
     if trade_date is None:
         trade_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    signals = get_today_signals(trade_date)
-    return {"trade_date": trade_date, "signals": signals}
+    db_path = _resolve_db_path_for_mode(mode)
+    signals = get_today_signals(trade_date, run_id=run_id, db_path=db_path)
+    return {"trade_date": trade_date, "mode": mode, "signals": signals}
 
 
 # ---------------------------------------------------------------------------
@@ -432,13 +521,18 @@ def api_ticker(
         default=None,
         description="YYYY-MM-DD; defaults to today UTC",
     ),
+    mode: str = Query(default="paper"),
+    run_id: Optional[int] = Query(default=None),
 ) -> dict:
     """Return full agent detail for one ticker: signals, researchers, decision."""
+    _validate_mode(mode)
     if trade_date is None:
         trade_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    detail = get_ticker_detail(ticker.upper(), trade_date)
+    db_path = _resolve_db_path_for_mode(mode)
+    detail = get_ticker_detail(ticker.upper(), trade_date, run_id=run_id, db_path=db_path)
     detail["ticker"] = ticker.upper()
     detail["trade_date"] = trade_date
+    detail["mode"] = mode
     return detail
 
 
@@ -461,8 +555,17 @@ def api_pending() -> dict:
 
 
 @app.post("/api/approve/{trade_id}")
-def api_approve(trade_id: int) -> dict:
+def api_approve(
+    trade_id: int,
+    mode: str = Query(default="paper"),
+) -> dict:
     """Approve a pending trade and execute it through the broker."""
+    _validate_mode(mode)
+    if mode == "backtest":
+        raise HTTPException(
+            status_code=403,
+            detail="Trade execution is disabled in backtest mode.",
+        )
     ok = approve_pending_trade(trade_id)
     if not ok:
         raise HTTPException(
@@ -483,8 +586,18 @@ def api_approve(trade_id: int) -> dict:
 
 
 @app.post("/api/reject/{trade_id}")
-def api_reject(trade_id: int, body: RejectBody | None = None) -> dict:
+def api_reject(
+    trade_id: int,
+    body: RejectBody | None = None,
+    mode: str = Query(default="paper"),
+) -> dict:
     """Reject a pending trade with an optional reason."""
+    _validate_mode(mode)
+    if mode == "backtest":
+        raise HTTPException(
+            status_code=403,
+            detail="Trade execution is disabled in backtest mode.",
+        )
     reason = body.reason if body else "No reason provided"
     ok = reject_pending_trade(trade_id, reason)
     if not ok:
@@ -501,10 +614,15 @@ def api_reject(trade_id: int, body: RejectBody | None = None) -> dict:
 
 
 @app.get("/api/positions")
-def api_positions() -> dict:
+def api_positions(
+    mode: str = Query(default="paper"),
+    run_id: Optional[int] = Query(default=None),
+) -> dict:
     """Return all currently open positions."""
-    positions = get_open_positions()
-    return {"positions": positions}
+    _validate_mode(mode)
+    db_path = _resolve_db_path_for_mode(mode)
+    positions = get_open_positions(run_id=run_id, db_path=db_path)
+    return {"positions": positions, "mode": mode}
 
 
 # ---------------------------------------------------------------------------
@@ -516,10 +634,14 @@ def api_positions() -> dict:
 def api_history(
     ticker: Optional[str] = Query(default=None),
     limit: int = Query(default=100, ge=1, le=1000),
+    mode: str = Query(default="paper"),
+    run_id: Optional[int] = Query(default=None),
 ) -> dict:
     """Return trade history, optionally filtered by ticker."""
-    trades = get_trade_history(ticker=ticker, limit=limit)
-    return {"trades": trades}
+    _validate_mode(mode)
+    db_path = _resolve_db_path_for_mode(mode)
+    trades = get_trade_history(ticker=ticker, limit=limit, run_id=run_id, db_path=db_path)
+    return {"trades": trades, "mode": mode}
 
 
 # ---------------------------------------------------------------------------
@@ -564,11 +686,16 @@ def api_reset_kill_switch(body: KillSwitchResetBody) -> dict:
 
 
 @app.get("/api/costs")
-def api_costs() -> dict:
+def api_costs(
+    mode: str = Query(default="paper"),
+) -> dict:
     """Return API spend summary: today, this week, all-time."""
+    _validate_mode(mode)
     cfg = load_config()
-    summary = get_cost_summary()
+    db_path = _resolve_db_path_for_mode(mode)
+    summary = get_cost_summary(db_path=db_path)
     summary["max_daily_usd"] = cfg["alerts"]["max_daily_api_cost_usd"]
+    summary["mode"] = mode
     return summary
 
 

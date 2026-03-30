@@ -113,6 +113,8 @@ def test_cache_miss_makes_api_call(tmp_db, mock_llm_response):
     }
     agent._use_cache = True
     agent._backtest_mode = False
+    agent._db_path = None
+    agent._backtest_run_id = None
 
     fake_result = LLMCallResult(
         raw_text='{"signal":1,"confidence":0.8}',
@@ -168,6 +170,8 @@ def test_cache_hit_skips_api_call(tmp_db, mock_llm_response):
     }
     agent._use_cache = True
     agent._backtest_mode = False
+    agent._db_path = None
+    agent._backtest_run_id = None
 
     mock_provider = MagicMock()
 

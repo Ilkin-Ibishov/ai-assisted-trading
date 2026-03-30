@@ -50,8 +50,26 @@ Thumbs.db
 /tmp_failed_query_new.py
 /tmp_query.py
 
+# Planning / spec documents (ephemeral task artefacts)
+/tasks/
+
 # IDE
 .vscode/
 
-# Docs (generated locally)
-/WALKTHROUGH.md
+# Python build artefacts
+*.egg-info/
+dist/
+build/
+.eggs/
+*.pyd
+
+# AI assistant config and project docs (local only — not for remote)
+.claude/
+.cursor/
+context/
+CLAUDE.md
+CURRENT_TASK.md
+PROJECT_SPEC.md
+TECHNICAL_DEBT.md
+changes_log.md
+WALKTHROUGH.md

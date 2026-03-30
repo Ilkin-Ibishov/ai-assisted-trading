@@ -51,6 +51,22 @@
       <div class="p-4 border-b border-border">
         <h1 class="text-blue-400 font-bold text-sm tracking-widest">AI TRADING</h1>
         <p class="text-muted text-xs mt-1">Dashboard v0.1</p>
+        <!-- Mode toggle -->
+        <div class="flex gap-1 mt-3">
+          <button id="btn-paper"    onclick="setMode('paper')"
+                  class="flex-1 text-xs py-1 rounded border transition-colors">Paper</button>
+          <button id="btn-backtest" onclick="setMode('backtest')"
+                  class="flex-1 text-xs py-1 rounded border transition-colors">Backtest</button>
+        </div>
+        <div id="mode-badge" class="mt-2 text-center text-xs font-bold tracking-widest rounded py-0.5"></div>
+        <!-- Backtest run selector (hidden in paper mode) -->
+        <div id="run-selector-wrap" class="hidden mt-2">
+          <label class="text-xs text-muted block mb-1">Run:</label>
+          <select id="run-selector" onchange="onRunSelected()"
+                  class="w-full bg-surface border border-border rounded px-2 py-1 text-xs text-gray-200">
+            <option value="">— all runs —</option>
+          </select>
+        </div>
       </div>
       <div class="flex-1 py-2">
         <div class="text-xs text-green-400 font-bold tracking-wider px-4 pt-3 pb-1">LIVE TRADING</div>
@@ -97,6 +113,92 @@ let backtestTrades = [];
 let backtestOpenPositions = [];
 let backtestChart = null;
 let backtestLastEvent = null;
+
+// Mode state (paper | backtest)
+let currentRunId = null;  // selected backtest run_id, or null for all/latest
+
+// ---------------------------------------------------------------------------
+// Mode helpers
+// ---------------------------------------------------------------------------
+function getMode() { return localStorage.getItem('tradingMode') || 'paper'; }
+
+function setMode(m) {
+  localStorage.setItem('tradingMode', m);
+  currentRunId = null;
+  updateModeUI();
+  if (m === 'backtest') loadBacktestRuns();
+  renderView();
+}
+
+function updateModeUI() {
+  const mode = getMode();
+  const btnP = document.getElementById('btn-paper');
+  const btnB = document.getElementById('btn-backtest');
+  const badge = document.getElementById('mode-badge');
+  const runWrap = document.getElementById('run-selector-wrap');
+
+  if (btnP) {
+    const active = mode === 'paper';
+    btnP.className = `flex-1 text-xs py-1 rounded border transition-colors ${active
+      ? 'bg-green-700 border-green-500 text-white'
+      : 'bg-surface border-border text-muted hover:border-gray-500'}`;
+  }
+  if (btnB) {
+    const active = mode === 'backtest';
+    btnB.className = `flex-1 text-xs py-1 rounded border transition-colors ${active
+      ? 'bg-amber-700 border-amber-500 text-white'
+      : 'bg-surface border-border text-muted hover:border-gray-500'}`;
+  }
+  if (badge) {
+    if (mode === 'paper') {
+      badge.textContent = '● PAPER TRADING';
+      badge.className = 'mt-2 text-center text-xs font-bold tracking-widest rounded py-0.5 bg-green-900/40 text-green-400';
+    } else {
+      badge.textContent = '● BACKTEST';
+      badge.className = 'mt-2 text-center text-xs font-bold tracking-widest rounded py-0.5 bg-amber-900/40 text-amber-400';
+    }
+  }
+  if (runWrap) runWrap.classList.toggle('hidden', mode !== 'backtest');
+}
+
+function getRunId() { return currentRunId; }
+
+function onRunSelected() {
+  const sel = document.getElementById('run-selector');
+  currentRunId = sel && sel.value ? parseInt(sel.value, 10) : null;
+  renderView();
+}
+
+async function loadBacktestRuns() {
+  try {
+    const data = await fetchJSON('/api/backtest/runs');
+    const runs = data.runs || [];
+    const sel = document.getElementById('run-selector');
+    if (!sel) return;
+    sel.innerHTML = '<option value="">— all runs —</option>' +
+      runs.map(r => {
+        const label = `Run #${r.id} — ${r.split} (${r.start_date || '?'} → ${r.end_date || '?'}) [${r.status}]`;
+        return `<option value="${r.id}">${escHtml(label)}</option>`;
+      }).join('');
+    // Auto-select the most recent completed run
+    const latest = runs.find(r => r.status === 'completed');
+    if (latest && !currentRunId) {
+      sel.value = String(latest.id);
+      currentRunId = latest.id;
+    }
+  } catch (e) {
+    console.warn('Could not load backtest runs:', e);
+  }
+}
+
+function modeSuffix(extra = '') {
+  const mode = getMode();
+  const run = getRunId();
+  let q = `mode=${mode}`;
+  if (run != null) q += `&run_id=${run}`;
+  if (extra) q += '&' + extra;
+  return q;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -243,8 +345,9 @@ async function renderUniverse() {
   refreshHealth();
   const $c = document.getElementById('content');
   try {
-    const data = await fetchJSON('/api/universe');
+    const data = await fetchJSON(`/api/universe?${modeSuffix()}`);
     const signals = data.signals || [];
+    const mode = data.mode || getMode();
 
     const grouped = {};
     signals.forEach(s => {
@@ -275,10 +378,13 @@ async function renderUniverse() {
     }
 
     if (!tickers.length) {
-      rows = `<tr><td colspan="6" class="px-3 py-8 text-center text-muted">No signals for ${data.trade_date}</td></tr>`;
+      const emptyMsg = mode === 'backtest'
+        ? `No backtest signals for ${data.trade_date}${getRunId() ? ` (run #${getRunId()})` : ''}`
+        : `No paper signals for ${data.trade_date}`;
+      rows = `<tr><td colspan="6" class="px-3 py-8 text-center text-muted">${emptyMsg}</td></tr>`;
     }
 
-    $c.innerHTML = sectionTitle(`Universe &mdash; ${data.trade_date}`, 'live') +
+    $c.innerHTML = sectionTitle(`Universe &mdash; ${data.trade_date}`, mode === 'backtest' ? 'backtest' : 'live') +
       tableWrap(['Ticker', 'News', 'Tech', 'Fund', 'Avg Conf', 'Summary'], rows);
   } catch (e) {
     $c.innerHTML = `<p class="text-red-400">Error loading universe: ${e.message}</p>`;
@@ -335,12 +441,16 @@ async function renderPending() {
 }
 
 async function approveTrade(id, btn) {
+  if (getMode() === 'backtest') {
+    alert('Trade execution is disabled in backtest mode.');
+    return;
+  }
   btn.disabled = true;
   btn.textContent = '...';
   const row = btn.closest('tr');
   row.querySelectorAll('button').forEach(b => { b.disabled = true; b.classList.add('opacity-50'); });
   try {
-    const res = await fetchJSON(`/api/approve/${id}`, { method: 'POST' });
+    const res = await fetchJSON(`/api/approve/${id}?mode=${getMode()}`, { method: 'POST' });
     btn.textContent = res.success ? 'Done' : 'Failed';
     btn.className = 'text-xs px-2 py-1 rounded ' + (res.success ? 'bg-green-900 text-green-300' : 'bg-red-900 text-red-300');
   } catch (e) {
@@ -350,12 +460,16 @@ async function approveTrade(id, btn) {
 }
 
 async function rejectTrade(id, btn) {
+  if (getMode() === 'backtest') {
+    alert('Trade execution is disabled in backtest mode.');
+    return;
+  }
   btn.disabled = true;
   btn.textContent = '...';
   const row = btn.closest('tr');
   row.querySelectorAll('button').forEach(b => { b.disabled = true; b.classList.add('opacity-50'); });
   try {
-    const res = await fetchJSON(`/api/reject/${id}`, {
+    const res = await fetchJSON(`/api/reject/${id}?mode=${getMode()}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason: 'Rejected via dashboard' }),
@@ -376,8 +490,8 @@ async function renderPositions() {
   const $c = document.getElementById('content');
   try {
     const [posData, pfData] = await Promise.all([
-      fetchJSON('/api/positions'),
-      fetchJSON('/api/portfolio'),
+      fetchJSON(`/api/positions?${modeSuffix()}`),
+      fetchJSON(`/api/portfolio?${modeSuffix()}`),
     ]);
     const pos = posData.positions || [];
     const snap = pfData.snapshot;
@@ -407,11 +521,13 @@ async function renderPositions() {
       ]);
     }
 
+    const mode = posData.mode || getMode();
     if (!pos.length) {
-      rows = `<tr><td colspan="6" class="px-3 py-8 text-center text-muted">No open positions</td></tr>`;
+      const emptyMsg = mode === 'backtest' ? 'No backtest positions' : 'No open positions';
+      rows = `<tr><td colspan="6" class="px-3 py-8 text-center text-muted">${emptyMsg}</td></tr>`;
     }
 
-    $c.innerHTML = sectionTitle('Open Positions', 'live') + summaryHtml +
+    $c.innerHTML = sectionTitle('Open Positions', mode === 'backtest' ? 'backtest' : 'live') + summaryHtml +
       tableWrap(['Ticker', 'Entry', 'Shares', 'Stop', 'Target Exit', 'Trade ID'], rows);
   } catch (e) {
     $c.innerHTML = `<p class="text-red-400">Error loading positions: ${e.message}</p>`;
@@ -438,7 +554,7 @@ async function renderTickerDetail() {
   if (!tk) { navigate('universe'); return; }
 
   try {
-    const data = await fetchJSON(`/api/ticker/${tk}`);
+    const data = await fetchJSON(`/api/ticker/${tk}?${modeSuffix()}`);
 
     // Decision header
     const dec = data.decision;
@@ -662,8 +778,9 @@ async function renderHistory() {
   refreshHealth();
   const $c = document.getElementById('content');
   try {
-    const data = await fetchJSON('/api/history');
+    const data = await fetchJSON(`/api/history?${modeSuffix()}`);
     const trades = data.trades || [];
+    const mode = data.mode || getMode();
 
     let rows = '';
     for (const t of trades) {
@@ -683,10 +800,11 @@ async function renderHistory() {
     }
 
     if (!trades.length) {
-      rows = `<tr><td colspan="9" class="px-3 py-8 text-center text-muted">No trade history</td></tr>`;
+      const emptyMsg = mode === 'backtest' ? 'No backtest trade history' : 'No trade history';
+      rows = `<tr><td colspan="9" class="px-3 py-8 text-center text-muted">${emptyMsg}</td></tr>`;
     }
 
-    $c.innerHTML = sectionTitle('Trade History', 'live') +
+    $c.innerHTML = sectionTitle('Trade History', mode === 'backtest' ? 'backtest' : 'live') +
       tableWrap(['Ticker', 'Dir', 'Status', 'Entry', 'Exit', 'Shares', 'PnL $', 'PnL %', 'Exit Reason'], rows);
   } catch (e) {
     $c.innerHTML = `<p class="text-red-400">Error loading history: ${e.message}</p>`;
@@ -1129,7 +1247,7 @@ async function renderCosts() {
   refreshHealth();
   const $c = document.getElementById('content');
   try {
-    const data = await fetchJSON('/api/costs');
+    const data = await fetchJSON(`/api/costs?${modeSuffix()}`);
     const pct = data.max_daily_usd > 0 ? Math.min(100, (data.today_usd / data.max_daily_usd) * 100) : 0;
     const barColor = pct > 80 ? 'bg-red-500' : pct > 50 ? 'bg-yellow-500' : 'bg-green-500';
 
@@ -1239,28 +1357,46 @@ async function loadLogs() {
 
   const date = dateEl.value;
   const lines = linesEl ? linesEl.value : 100;
+  const mode = getMode();
 
   try {
-    const data = await fetchJSON(`/api/logs?date=${date}&lines=${lines}`);
+    const data = await fetchJSON(`/api/logs?date=${date}&lines=${lines}&mode=${mode}`);
 
     if (!data.entries || !data.entries.length) {
       if (summaryEl) summaryEl.innerHTML = '<span class="text-muted">0 entries</span>';
-      container.innerHTML = '<div class="text-muted text-sm p-4">No log entries for this date.</div>';
+      container.innerHTML = `<div class="text-muted text-sm p-4">No ${mode} log entries for ${date}.</div>`;
       return;
     }
 
-    // Compute summary stats
-    const entries = data.entries.filter(e => !e.raw);
-    const totalCost = entries.reduce((s, e) => s + (e.cost_usd || 0), 0);
-    const totalIn = entries.reduce((s, e) => s + (e.input_tokens || 0), 0);
-    const totalOut = entries.reduce((s, e) => s + (e.output_tokens || 0), 0);
+    // Compute summary stats (skip failure events and raw lines)
+    const normalEntries = data.entries.filter(e => !e.raw && !e.event);
+    const failEntries = data.entries.filter(e => e.event === 'llm_call_failed');
+    const totalCost = normalEntries.reduce((s, e) => s + (e.cost_usd || 0), 0);
+    const totalIn = normalEntries.reduce((s, e) => s + (e.input_tokens || 0), 0);
+    const totalOut = normalEntries.reduce((s, e) => s + (e.output_tokens || 0), 0);
+    const failBadge = failEntries.length
+      ? `<span class="text-red-400">${failEntries.length} error${failEntries.length > 1 ? 's' : ''}</span>`
+      : '';
     if (summaryEl) summaryEl.innerHTML = `
       <span class="text-muted">${data.count} entries</span>
       <span class="text-yellow-400">${(totalIn + totalOut).toLocaleString()} tokens</span>
-      <span class="text-green-400">$${totalCost.toFixed(4)} total</span>`;
+      <span class="text-green-400">$${totalCost.toFixed(4)} total</span>
+      ${failBadge}`;
 
     const rows = data.entries.map(e => {
       if (e.raw) return `<tr class="border-b border-border/30"><td colspan="7" class="px-3 py-1.5 text-xs text-gray-500 font-mono">${escHtml(e.raw)}</td></tr>`;
+      // Failure event row
+      if (e.event === 'llm_call_failed') {
+        return `<tr class="border-b border-border/30 bg-red-900/10">
+          <td class="px-3 py-2 text-xs text-gray-400 font-mono whitespace-nowrap">${escHtml(_fmtLogTs(e.ts))}</td>
+          <td class="px-3 py-2 whitespace-nowrap">${_agentBadge(e.agent || '')}</td>
+          <td class="px-3 py-2 text-xs font-bold text-gray-200 whitespace-nowrap">${escHtml(e.ticker || '')}</td>
+          <td class="px-3 py-2 text-xs text-gray-500 whitespace-nowrap">${escHtml(e.model || '')}</td>
+          <td colspan="3" class="px-3 py-2 text-xs text-red-400">
+            <span class="font-bold">[${escHtml(e.error_type || 'ERROR')}]</span> ${escHtml(e.error || '')}
+          </td>
+        </tr>`;
+      }
       const ts = e.ts || e.timestamp || '';
       const agent = e.agent || '';
       const model = e.model || '';
@@ -1314,6 +1450,8 @@ function escHtml(str) {
 // ---------------------------------------------------------------------------
 document.addEventListener('DOMContentLoaded', () => {
   updateNavHighlight();
+  updateModeUI();
+  if (getMode() === 'backtest') loadBacktestRuns();
   renderUniverse();
 });
 </script>
