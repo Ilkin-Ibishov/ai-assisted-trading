@@ -74,8 +74,6 @@
         <a onclick="navigate('pending')"   class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="pending">Pending Trades</a>
         <a onclick="navigate('positions')" class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="positions">Positions</a>
         <a onclick="navigate('history')"   class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="history">Trade History</a>
-        <div class="text-xs text-purple-400 font-bold tracking-wider px-4 pt-4 pb-1 border-t border-border mt-2">BACKTESTING</div>
-        <a onclick="navigate('backtest')" class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="backtest">Backtest</a>
         <div class="text-xs text-muted font-bold tracking-wider px-4 pt-4 pb-1 border-t border-border mt-2">SYSTEM</div>
         <a onclick="navigate('costs')"     class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="costs">API Costs</a>
         <a onclick="navigate('health')"    class="nav-link block px-4 py-2.5 text-sm cursor-pointer" data-view="health">System Health</a>
@@ -403,9 +401,16 @@ async function renderPending() {
     const data = await fetchJSON('/api/pending');
     const trades = data.trades || [];
 
+    const inBacktest = getMode() === 'backtest';
+    const btnDisabledClass = 'opacity-40 cursor-not-allowed bg-gray-700 text-gray-400 text-xs px-2 py-1 rounded';
     let rows = '';
     for (const t of trades) {
       const mins = minutesUntil(t.expires_at);
+      const actionBtns = inBacktest
+        ? `<button disabled class="${btnDisabledClass} mr-1" title="Disabled in backtest mode">Approve</button>` +
+          `<button disabled class="${btnDisabledClass}" title="Disabled in backtest mode">Reject</button>`
+        : `<button onclick="approveTrade(${t.id}, this)" class="approve-btn bg-green-700 hover:bg-green-600 text-white text-xs px-2 py-1 rounded mr-1">Approve</button>` +
+          `<button onclick="rejectTrade(${t.id}, this)" class="reject-btn bg-red-700 hover:bg-red-600 text-white text-xs px-2 py-1 rounded">Reject</button>`;
       rows += tableRow([
         `<span class="font-bold text-blue-400">${t.ticker}</span>`,
         `<span class="${t.direction === 'BUY' ? 'text-green-400' : 'text-red-400'}">${t.direction}</span>`,
@@ -415,8 +420,7 @@ async function renderPending() {
         t.confidence != null ? Number(t.confidence).toFixed(2) : '—',
         `<span class="text-xs text-muted max-w-[200px] truncate inline-block">${t.primary_reason || '—'}</span>`,
         `<span class="countdown" data-expires="${t.expires_at}">${mins}m</span>`,
-        `<button onclick="approveTrade(${t.id}, this)" class="approve-btn bg-green-700 hover:bg-green-600 text-white text-xs px-2 py-1 rounded mr-1">Approve</button>` +
-        `<button onclick="rejectTrade(${t.id}, this)" class="reject-btn bg-red-700 hover:bg-red-600 text-white text-xs px-2 py-1 rounded">Reject</button>`,
+        actionBtns,
       ]);
     }
 
@@ -424,7 +428,7 @@ async function renderPending() {
       rows = `<tr><td colspan="9" class="px-3 py-8 text-center text-muted">No pending trades</td></tr>`;
     }
 
-    $c.innerHTML = sectionTitle('Pending Trades', 'live') +
+    $c.innerHTML = sectionTitle('Pending Trades', inBacktest ? 'backtest' : 'live') +
       tableWrap(['Ticker', 'Dir', 'Shares', 'Price', 'Conv', 'Conf', 'Reason', 'Expires', 'Actions'], rows);
 
     // Live countdown every second
