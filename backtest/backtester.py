@@ -26,6 +26,7 @@ if _PROJECT_ROOT not in sys.path:
 import pandas as pd
 
 from config.loader import load_config
+from utils.trading_calendar import get_trading_days
 from db.db import (
     init_backtest_db as db_init_backtest_db,
     open_trade as db_open_trade,
@@ -69,8 +70,13 @@ class BacktestPosition:
 
 
 def generate_trading_days(start: str, end: str) -> list[str]:
-    """Return business-day date strings between *start* and *end* (inclusive)."""
-    return [d.strftime("%Y-%m-%d") for d in pd.bdate_range(start, end)]
+    """Return NYSE trading session date strings between *start* and *end* (inclusive).
+
+    Delegates to utils.trading_calendar.get_trading_days which excludes weekends
+    and NYSE holidays (New Year's, MLK, Presidents', Good Friday, Memorial Day,
+    Juneteenth, Independence Day, Labor Day, Thanksgiving, Christmas).
+    """
+    return get_trading_days(start, end)
 
 
 def get_date_range(split: str) -> tuple[str, str]:
