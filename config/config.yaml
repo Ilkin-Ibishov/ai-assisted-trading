@@ -49,6 +49,7 @@ risk:
   min_conviction_to_trade: 5
   min_conviction_delta:    2
   long_only:               true
+  max_positions_per_sector: 1
   atr_stop_multiplier:     2.5
   atr_stop_min_pct:        0.03
   atr_stop_max_pct:        0.10

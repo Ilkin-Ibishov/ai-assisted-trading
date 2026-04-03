@@ -25,8 +25,35 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from config.loader import load_config
+from db.db import insert_blocked_signal
 
 log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Sector lookup cache (session-scoped — sectors don't change intraday)
+# ---------------------------------------------------------------------------
+
+_SECTOR_CACHE: dict[str, str | None] = {}
+
+
+def _get_sector(ticker: str) -> str | None:
+    """Return the GICS sector string for *ticker* via yfinance, or None on failure.
+
+    Results are cached for the lifetime of the process (sectors are stable
+    intraday). On any failure, returns None so the caller can fail open.
+    """
+    if ticker in _SECTOR_CACHE:
+        return _SECTOR_CACHE[ticker]
+    try:
+        import yfinance as yf
+        info = yf.Ticker(ticker).info
+        sector: str | None = info.get("sector") or None
+        _SECTOR_CACHE[ticker] = sector
+        return sector
+    except Exception as exc:
+        log.warning("Sector lookup failed for %s: %s — allowing trade", ticker, exc)
+        _SECTOR_CACHE[ticker] = None
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -213,17 +240,26 @@ def evaluate_trade(
     earnings_near: bool = False,
     long_only: bool | None = None,
     trade_date: str | None = None,
+    trader_summary: str | None = None,
+    bull_conviction: float | None = None,
+    bear_conviction: float | None = None,
 ) -> RiskDecision:
     """Run all risk checks and return an approval or rejection.
 
     Checks (in order):
         1. Kill switch active?
         2. Decision is HOLD? (no trade needed)
-        3. Long-only mode blocks SELL (no short selling)?
+        3. Long-only mode blocks SELL (no short selling)? → logs to blocked_signals
         4. Conviction too low?
         5. Already holding this ticker?
-        6. Max portfolio exposure would be breached?
-        7. Position size calculation → approve
+        6. Sector concentration limit exceeded?
+        7. Max portfolio exposure would be breached?
+        8. Position size calculation → approve
+
+    Args:
+        trader_summary: Trader agent primary_reason, stored in blocked_signals.
+        bull_conviction: Bull researcher conviction score, stored in blocked_signals.
+        bear_conviction: Bear researcher conviction score, stored in blocked_signals.
     """
     cfg = load_config()
     risk = cfg["risk"]
@@ -248,6 +284,22 @@ def evaluate_trade(
 
     _long_only = long_only if long_only is not None else risk.get("long_only", False)
     if _long_only and decision_str == "SELL":
+        # Log the blocked signal before rejecting — SELL decisions carry real signal
+        # quality data and must not be silently discarded.
+        if trade_date is not None:
+            try:
+                insert_blocked_signal(
+                    trade_date=trade_date,
+                    ticker=ticker,
+                    direction=decision_str,
+                    conviction=float(conviction),
+                    block_reason="long_only",
+                    trader_summary=trader_summary,
+                    bull_conviction=bull_conviction,
+                    bear_conviction=bear_conviction,
+                )
+            except Exception as exc:
+                log.warning("Failed to log blocked signal for %s: %s", ticker, exc)
         return RiskDecision(
             approved=False,
             rejection_reason="long_only: no short selling",
@@ -275,6 +327,28 @@ def evaluate_trade(
             stop_price=None,
             notes="Close existing position before opening a new one",
         )
+
+    # Sector concentration check
+    max_per_sector = risk.get("max_positions_per_sector")
+    if max_per_sector is not None and open_positions:
+        new_sector = _get_sector(ticker)
+        if new_sector is not None:
+            for pos in open_positions:
+                pos_sector = _get_sector(pos["ticker"])
+                if pos_sector == new_sector:
+                    return RiskDecision(
+                        approved=False,
+                        rejection_reason=(
+                            f"Sector concentration limit: already have open position "
+                            f"in {new_sector}"
+                        ),
+                        approved_shares=None,
+                        stop_price=None,
+                        notes=(
+                            f"{pos['ticker']} is also in {new_sector} — "
+                            f"max {max_per_sector} position(s) per sector"
+                        ),
+                    )
 
     shares = calculate_shares(
         conviction, portfolio.total_value, entry_price,

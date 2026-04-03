@@ -142,6 +142,7 @@ def init_db(db_path: Path | None = None) -> None:
             "ALTER TABLE portfolio_snapshots ADD COLUMN realized_pnl REAL",
             "ALTER TABLE portfolio_snapshots ADD COLUMN unrealized_pnl REAL",
             "ALTER TABLE portfolio_snapshots ADD COLUMN commission_paid REAL",
+            "ALTER TABLE pending_trades ADD COLUMN stop_price REAL",
         ])
 
         conn.close()
@@ -954,6 +955,41 @@ def get_latest_snapshot(
         return None
 
 
+def insert_blocked_signal(
+    trade_date: str,
+    ticker: str,
+    direction: str,
+    conviction: float,
+    block_reason: str,
+    *,
+    trader_summary: str | None = None,
+    bull_conviction: float | None = None,
+    bear_conviction: float | None = None,
+    db_path: Path | None = None,
+) -> int:
+    """Insert a row into blocked_signals and return the new row id.
+
+    Called by the risk manager when a valid signal (e.g. SELL) is blocked by
+    a hard rule (e.g. long_only) so the signal is preserved for later analysis.
+    """
+    try:
+        conn = _connect(db_path)
+        cur = conn.execute(
+            """INSERT INTO blocked_signals
+               (trade_date, ticker, direction, conviction, block_reason,
+                trader_summary, bull_conviction, bear_conviction)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (trade_date, ticker, direction, conviction, block_reason,
+             trader_summary, bull_conviction, bear_conviction),
+        )
+        conn.commit()
+        conn.close()
+        return cur.lastrowid
+    except sqlite3.Error as exc:
+        log.error("insert_blocked_signal failed for %s %s: %s", direction, ticker, exc)
+        return -1
+
+
 def insert_health_check(
     claude_ok: int,
     alpaca_ok: int,
@@ -1056,21 +1092,29 @@ def insert_pending_trade(
     trader_decision_id: int | None,
     expires_at: str,
     *,
+    stop_price: float | None = None,
     db_path: Path | None = None,
 ) -> int:
-    """Insert a pending trade with status='pending'. Returns the row id."""
+    """Insert a pending trade with status='pending'. Returns the row id.
+
+    Args:
+        stop_price: ATR-based stop price from risk_manager.evaluate_trade().
+            Stored so execute_approved_trade() can use the same stop that was
+            computed at decision time. NULL for legacy rows — executor falls back
+            to fixed stop_loss_pct.
+    """
     try:
         conn = _connect(db_path)
         cur = conn.execute(
             """INSERT INTO pending_trades
                (ts, ticker, direction, suggested_shares, suggested_price,
                 conviction, confidence, primary_reason, hold_days,
-                status, expires_at, trader_decision_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                status, expires_at, trader_decision_id, stop_price)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
             (
                 _utcnow(), ticker, direction, suggested_shares, suggested_price,
                 conviction, confidence, primary_reason, hold_days,
-                expires_at, trader_decision_id,
+                expires_at, trader_decision_id, stop_price,
             ),
         )
         conn.commit()

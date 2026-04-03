@@ -162,6 +162,19 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     error             TEXT
 );
 
+CREATE TABLE IF NOT EXISTS blocked_signals (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date      TEXT    NOT NULL,
+    ticker          TEXT    NOT NULL,
+    direction       TEXT    NOT NULL,
+    conviction      REAL    NOT NULL,
+    block_reason    TEXT    NOT NULL,
+    trader_summary  TEXT,
+    bull_conviction REAL,
+    bear_conviction REAL,
+    created_at      TEXT    DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS pending_trades (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     ts                  TEXT    NOT NULL,

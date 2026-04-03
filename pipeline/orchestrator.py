@@ -258,6 +258,9 @@ def process_single_ticker(
         conviction=winning_conviction,
         long_only=long_only,
         trade_date=trade_date,
+        trader_summary=trader_output.primary_reason,
+        bull_conviction=float(bull_output.conviction),
+        bear_conviction=float(bear_output.conviction),
     )
 
     result["risk"] = asdict(risk_result)
@@ -277,6 +280,7 @@ def process_single_ticker(
             primary_reason=trader_output.primary_reason or "",
             hold_days=trader_output.hold_days,
             trader_decision_id=trader_decision_id,
+            stop_price=risk_result.stop_price,
         )
         result["trade_execution"] = {
             "success": exec_result.success,

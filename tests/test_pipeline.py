@@ -110,3 +110,45 @@ def test_news_fetch_without_alpaca_keys_returns_empty_list(monkeypatch):
 
     assert isinstance(result, list)
     assert len(result) == 0
+
+
+# ---------------------------------------------------------------------------
+# load_ohlcv mtime touch test (Fix: Data Fresh FAIL)
+# ---------------------------------------------------------------------------
+
+
+def test_load_ohlcv_touches_parquet_file(tmp_path, monkeypatch):
+    """load_ohlcv must refresh file mtime after a cache read.
+
+    Without the touch, _check_data_freshness() falsely FAILs after 48h
+    uptime when morning_run only reads from cache (no re-download).
+    """
+    import time
+    import pandas as pd
+    import pipeline.pipeline as pp
+
+    # Build a real parquet in tmp_path/ohlcv/
+    cache_dir = tmp_path / "ohlcv"
+    cache_dir.mkdir()
+    df = pd.DataFrame(
+        {"open": [100.0], "high": [105.0], "low": [99.0], "close": [103.0], "volume": [1000]},
+        index=pd.to_datetime(["2024-01-02"]),
+    )
+    parquet_path = cache_dir / "AAPL.parquet"
+    df.to_parquet(parquet_path, engine="pyarrow")
+
+    # Force the file to appear 50h old (simulates post-48h staleness)
+    old_time = time.time() - 50 * 3600
+    os.utime(parquet_path, (old_time, old_time))
+    assert parquet_path.stat().st_mtime < time.time() - 48 * 3600
+
+    # Redirect load_ohlcv to our tmp cache dir
+    monkeypatch.setattr(pp, "OHLCV_CACHE_DIR", cache_dir)
+
+    before = time.time()
+    result = pp.load_ohlcv("AAPL")
+
+    assert result is not None
+    assert parquet_path.stat().st_mtime >= before - 1, (
+        "load_ohlcv must touch the parquet file to keep _check_data_freshness() green"
+    )

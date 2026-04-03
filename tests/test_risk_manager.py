@@ -17,6 +17,8 @@ if _PROJECT_ROOT not in sys.path:
 
 import pandas as pd
 
+from unittest.mock import patch
+
 from risk.risk_manager import (
     PortfolioState,
     RiskDecision,
@@ -241,3 +243,101 @@ def test_atr_stop_falls_back_on_insufficient_data():
     trade_date = "2022-02-01"
     stop = calculate_stop_price(200.0, "TEST", trade_date, "BUY", ohlcv_df=df)
     assert stop is None, "Should return None with < 14 rows, signalling fixed fallback"
+
+
+# ═══════════════════════════════════════════════════════════════
+# Sector concentration limit
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_sector_concentration_blocks_same_sector():
+    """New trade in same sector as existing open position → blocked."""
+    portfolio = _build_portfolio(invested=0)
+    open_positions = [{"ticker": "MRK"}]
+
+    with patch("risk.risk_manager._get_sector", side_effect=lambda t: "Healthcare"):
+        rd = evaluate_trade("BUY", "LLY", portfolio, open_positions, 150.0, 7)
+
+    assert rd.approved is False
+    assert "sector concentration" in rd.rejection_reason.lower()
+    assert "Healthcare" in rd.rejection_reason
+
+
+def test_sector_concentration_allows_different_sector():
+    """New trade in a different sector → passes through normally."""
+    portfolio = _build_portfolio(invested=0)
+    open_positions = [{"ticker": "MRK"}]
+
+    def _mock_sector(ticker: str) -> str:
+        return "Healthcare" if ticker == "MRK" else "Technology"
+
+    with patch("risk.risk_manager._get_sector", side_effect=_mock_sector):
+        rd = evaluate_trade("BUY", "NVDA", portfolio, open_positions, 500.0, 7)
+
+    assert rd.approved is True
+
+
+def test_sector_concentration_allows_on_lookup_failure():
+    """If sector lookup returns None for new ticker → trade allowed (fail open)."""
+    portfolio = _build_portfolio(invested=0)
+    open_positions = [{"ticker": "MRK"}]
+
+    with patch("risk.risk_manager._get_sector", return_value=None):
+        rd = evaluate_trade("BUY", "LLY", portfolio, open_positions, 150.0, 7)
+
+    assert rd.approved is True
+
+
+# ═══════════════════════════════════════════════════════════════
+# Blocked SELL signal logging
+# ═══════════════════════════════════════════════════════════════
+
+
+def test_blocked_sell_written_to_db(tmp_path):
+    """SELL blocked by long_only must be written to blocked_signals table."""
+    from db.db import init_db, insert_blocked_signal
+    db_path = tmp_path / "test.db"
+    init_db(db_path)
+
+    portfolio = _build_portfolio()
+
+    with patch("risk.risk_manager.insert_blocked_signal") as mock_insert:
+        rd = evaluate_trade(
+            "SELL", "AVGO", portfolio, [], 150.0, 7,
+            long_only=True,
+            trade_date="2024-03-15",
+            trader_summary="Strong bearish momentum",
+            bull_conviction=4.0,
+            bear_conviction=8.0,
+        )
+
+    assert rd.approved is False
+    assert "long_only" in rd.rejection_reason
+    mock_insert.assert_called_once()
+    call_kwargs = mock_insert.call_args[1]
+    assert call_kwargs["ticker"] == "AVGO"
+    assert call_kwargs["direction"] == "SELL"
+    assert call_kwargs["block_reason"] == "long_only"
+    assert call_kwargs["trader_summary"] == "Strong bearish momentum"
+    assert call_kwargs["bull_conviction"] == 4.0
+    assert call_kwargs["bear_conviction"] == 8.0
+
+
+def test_buy_not_written_to_blocked_signals():
+    """BUY decisions must NOT be written to blocked_signals even if rejected."""
+    portfolio = _build_portfolio(kill_switch=True)
+
+    with patch("risk.risk_manager.insert_blocked_signal") as mock_insert:
+        evaluate_trade("BUY", "AAPL", portfolio, [], 170.0, 8, trade_date="2024-03-15")
+
+    mock_insert.assert_not_called()
+
+
+def test_hold_not_written_to_blocked_signals():
+    """HOLD decisions must NOT be written to blocked_signals."""
+    portfolio = _build_portfolio()
+
+    with patch("risk.risk_manager.insert_blocked_signal") as mock_insert:
+        evaluate_trade("HOLD", "AAPL", portfolio, [], 170.0, 7, trade_date="2024-03-15")
+
+    mock_insert.assert_not_called()

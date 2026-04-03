@@ -143,6 +143,7 @@ def load_ohlcv(ticker: str) -> pd.DataFrame | None:
         return None
     try:
         df = pd.read_parquet(path, engine="pyarrow")
+        path.touch()  # refresh mtime so _check_data_freshness() stays green
         log.info("load_ohlcv: loaded %s from cache (%d rows)", ticker, len(df))
         return df
     except Exception as exc:

@@ -34,6 +34,7 @@ from db.db import (
     init_db,
     insert_agent_call,
     insert_agent_signal,
+    insert_blocked_signal,
     insert_health_check,
     insert_pending_trade,
     insert_portfolio_snapshot,
@@ -53,6 +54,7 @@ EXPECTED_TABLES = {
     "portfolio_snapshots",
     "prompt_versions",
     "system_health",
+    "blocked_signals",
 }
 
 
@@ -536,3 +538,30 @@ def test_get_latest_snapshot_returns_most_recent(tmp_db):
     assert snap["cash_usd"] == 6000.0
     assert snap["unrealized_pnl"] == 500.0
     assert snap["open_positions"] == 4
+
+
+def test_insert_blocked_signal_persists_row(tmp_db):
+    """insert_blocked_signal must write all fields and return a positive row id."""
+    row_id = insert_blocked_signal(
+        trade_date="2024-03-15",
+        ticker="AVGO",
+        direction="SELL",
+        conviction=7.0,
+        block_reason="long_only",
+        trader_summary="Strong bearish momentum",
+        bull_conviction=4.0,
+        bear_conviction=8.0,
+        db_path=tmp_db,
+    )
+    assert row_id > 0
+
+    rows = _query(tmp_db, "SELECT * FROM blocked_signals WHERE id = ?", (row_id,))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["ticker"] == "AVGO"
+    assert row["direction"] == "SELL"
+    assert row["conviction"] == 7.0
+    assert row["block_reason"] == "long_only"
+    assert row["trader_summary"] == "Strong bearish momentum"
+    assert row["bull_conviction"] == 4.0
+    assert row["bear_conviction"] == 8.0

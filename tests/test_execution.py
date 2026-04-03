@@ -473,12 +473,63 @@ def test_execute_auto_trade_no_open_trade_without_fill_price(tmp_db):
                 result = execute_auto_trade(
                     ticker="AAPL", direction="BUY", shares=10, price=175.0,
                     conviction=8, confidence=0.85, primary_reason="test",
-                    hold_days=5, trader_decision_id=1,
+                    hold_days=5, trader_decision_id=1, stop_price=168.0,
                 )
                 assert result.success is False
                 assert result.order_id == "pending-2"
                 assert "fill price" in (result.error or "").lower()
                 mock_open.assert_not_called()
+
+
+def test_execute_auto_trade_uses_passed_stop_price(tmp_db):
+    """ATR stop from risk_manager must reach open_trade — not recalculated as fixed 4%."""
+    atr_stop = 163.50  # distinct from 175.0 * 0.96 = 168.0 (fixed 4%)
+    mock_broker = _make_mock_broker(
+        order_result=OrderResult(
+            success=True, order_id="atr-order",
+            filled_price=175.0, shares=10, error=None,
+        ),
+    )
+    with patch("execution.executor._is_kill_switch_active", return_value=False):
+        with patch("execution.executor.get_broker", return_value=mock_broker):
+            with patch("execution.executor.open_trade") as mock_open:
+                from execution.executor import execute_auto_trade
+                result = execute_auto_trade(
+                    ticker="AAPL", direction="BUY", shares=10, price=175.0,
+                    conviction=8, confidence=0.85, primary_reason="test",
+                    hold_days=5, trader_decision_id=1, stop_price=atr_stop,
+                )
+                assert result.success is True
+                call_kwargs = mock_open.call_args[1]
+                assert call_kwargs["stop_price"] == atr_stop, (
+                    f"Expected ATR stop {atr_stop}, got {call_kwargs['stop_price']} "
+                    f"(fixed 4% would be 168.0)"
+                )
+
+
+def test_execute_auto_trade_falls_back_to_fixed_pct_when_stop_price_none(tmp_db):
+    """When stop_price=None (ATR unavailable), executor falls back to config stop_loss_pct."""
+    mock_broker = _make_mock_broker(
+        order_result=OrderResult(
+            success=True, order_id="fallback-order",
+            filled_price=175.0, shares=10, error=None,
+        ),
+    )
+    with patch("execution.executor._is_kill_switch_active", return_value=False):
+        with patch("execution.executor.get_broker", return_value=mock_broker):
+            with patch("execution.executor.open_trade") as mock_open:
+                with patch("execution.executor.load_config") as mock_cfg:
+                    mock_cfg.return_value = {"risk": {"stop_loss_pct": 0.04}}
+                    from execution.executor import execute_auto_trade
+                    result = execute_auto_trade(
+                        ticker="AAPL", direction="BUY", shares=10, price=175.0,
+                        conviction=8, confidence=0.85, primary_reason="test",
+                        hold_days=5, trader_decision_id=1, stop_price=None,
+                    )
+                    assert result.success is True
+                    call_kwargs = mock_open.call_args[1]
+                    expected_fixed = round(175.0 * (1 - 0.04), 2)  # 168.0
+                    assert call_kwargs["stop_price"] == expected_fixed
 
 
 def test_submit_for_approval_sets_correct_expiry(tmp_db):
@@ -500,3 +551,76 @@ def test_submit_for_approval_sets_correct_expiry(tmp_db):
         expected = datetime.now(timezone.utc) + timedelta(minutes=30)
         delta = abs((expires_at - expected).total_seconds())
         assert delta < 5, f"Expiry off by {delta:.1f}s (expected within 5s)"
+
+
+def test_submit_for_approval_passes_stop_price(tmp_db):
+    """stop_price kwarg is forwarded to insert_pending_trade."""
+    with patch("execution.executor.insert_pending_trade") as mock_insert:
+        mock_insert.return_value = 99
+        from execution.executor import submit_for_approval
+        submit_for_approval(
+            ticker="AAPL", direction="BUY", suggested_shares=10,
+            suggested_price=175.0, conviction=8, confidence=0.85,
+            primary_reason="test", hold_days=5, trader_decision_id=1,
+            stop_price=163.50,
+        )
+        call_kwargs = mock_insert.call_args[1]
+        assert call_kwargs.get("stop_price") == 163.50
+
+
+def test_execute_approved_trade_uses_stored_stop_price(tmp_db):
+    """ATR stop stored in pending_trades row must reach open_trade — not recalculated."""
+    atr_stop = 163.50  # distinct from 175.0 * 0.96 = 168.0 (fixed 4%)
+    success_result = OrderResult(
+        success=True, order_id="atr-approved",
+        filled_price=175.0, shares=10, error=None,
+    )
+    mock_broker = _make_mock_broker(order_result=success_result)
+
+    with patch("execution.executor._is_kill_switch_active", return_value=False):
+        with patch("execution.executor.get_pending_trade_by_id") as mock_get:
+            mock_get.return_value = {
+                "id": 1, "status": "approved", "ticker": "AAPL",
+                "direction": "BUY", "suggested_shares": 10,
+                "suggested_price": 175.0, "hold_days": 5,
+                "trader_decision_id": 1, "expires_at": _FUTURE,
+                "stop_price": atr_stop,
+            }
+            with patch("execution.executor.get_broker", return_value=mock_broker):
+                with patch("execution.executor.open_trade") as mock_open:
+                    from execution.executor import execute_approved_trade
+                    result = execute_approved_trade(1)
+                    assert result.success is True
+                    call_kwargs = mock_open.call_args[1]
+                    assert call_kwargs["stop_price"] == atr_stop, (
+                        f"Expected ATR stop {atr_stop}, got {call_kwargs['stop_price']}"
+                    )
+
+
+def test_execute_approved_trade_falls_back_to_fixed_pct_when_stop_price_none(tmp_db):
+    """When stop_price is NULL in the pending trade, fall back to fixed pct with warning."""
+    success_result = OrderResult(
+        success=True, order_id="fallback-approved",
+        filled_price=175.0, shares=10, error=None,
+    )
+    mock_broker = _make_mock_broker(order_result=success_result)
+
+    with patch("execution.executor._is_kill_switch_active", return_value=False):
+        with patch("execution.executor.get_pending_trade_by_id") as mock_get:
+            mock_get.return_value = {
+                "id": 1, "status": "approved", "ticker": "AAPL",
+                "direction": "BUY", "suggested_shares": 10,
+                "suggested_price": 175.0, "hold_days": 5,
+                "trader_decision_id": 1, "expires_at": _FUTURE,
+                "stop_price": None,
+            }
+            with patch("execution.executor.get_broker", return_value=mock_broker):
+                with patch("execution.executor.open_trade") as mock_open:
+                    with patch("execution.executor.load_config") as mock_cfg:
+                        mock_cfg.return_value = {"risk": {"stop_loss_pct": 0.04}}
+                        from execution.executor import execute_approved_trade
+                        result = execute_approved_trade(1)
+                        assert result.success is True
+                        call_kwargs = mock_open.call_args[1]
+                        expected_fixed = round(175.0 * (1 - 0.04), 2)  # 168.0
+                        assert call_kwargs["stop_price"] == expected_fixed

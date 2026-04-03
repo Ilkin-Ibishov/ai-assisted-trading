@@ -48,11 +48,17 @@ def submit_for_approval(
     primary_reason: str,
     hold_days: int,
     trader_decision_id: int,
+    stop_price: float | None = None,
 ) -> int:
     """Queue a trade for manual approval via the dashboard.
 
     Computes ``expires_at`` from config's ``execution.approval_window_minutes``
     and inserts into the pending_trades table.
+
+    Args:
+        stop_price: ATR-based stop price from risk_manager. Stored in the
+            pending_trades row and used by execute_approved_trade() when the
+            trade is approved.
 
     Returns:
         The pending_trade row id.
@@ -74,6 +80,7 @@ def submit_for_approval(
         hold_days=hold_days,
         trader_decision_id=trader_decision_id,
         expires_at=expires_at,
+        stop_price=stop_price,
     )
     log.info(
         "Pending trade queued: %s %s, expires %s",
@@ -167,12 +174,18 @@ def execute_approved_trade(pending_trade_id: int) -> OrderResult:
 
     if result.success:
         cfg = load_config()
-        stop_loss_pct = cfg["risk"]["stop_loss_pct"]
         entry_price = result.filled_price or trade["suggested_price"]
-        if side == "buy":
-            stop_price = round(entry_price * (1 - stop_loss_pct), 2)
-        else:
-            stop_price = round(entry_price * (1 + stop_loss_pct), 2)
+        stop_price = trade.get("stop_price")
+        if stop_price is None:
+            log.warning(
+                "No ATR stop stored for %s — falling back to fixed pct",
+                trade["ticker"],
+            )
+            stop_loss_pct = cfg["risk"]["stop_loss_pct"]
+            if side == "buy":
+                stop_price = round(entry_price * (1 - stop_loss_pct), 2)
+            else:
+                stop_price = round(entry_price * (1 + stop_loss_pct), 2)
 
         open_trade(
             ticker=trade["ticker"],
@@ -225,11 +238,17 @@ def execute_auto_trade(
     primary_reason: str,
     hold_days: int,
     trader_decision_id: int,
+    stop_price: float | None = None,
 ) -> OrderResult:
     """Execute a trade immediately when auto_trade is enabled.
 
     Runs the same 5 safety checks as execute_approved_trade but skips the
     pending_trades table entirely.
+
+    Args:
+        stop_price: ATR-based stop price from risk_manager.evaluate_trade().
+            When provided, used directly for open_trade(). Falls back to
+            fixed stop_loss_pct from config only if None (e.g. ATR unavailable).
     """
     if _is_kill_switch_active():
         return OrderResult(
@@ -277,12 +296,14 @@ def execute_auto_trade(
 
     if result.success:
         cfg = load_config()
-        stop_loss_pct = cfg["risk"]["stop_loss_pct"]
         entry_price = result.filled_price or price
-        if side == "buy":
-            stop_price = round(entry_price * (1 - stop_loss_pct), 2)
-        else:
-            stop_price = round(entry_price * (1 + stop_loss_pct), 2)
+        if stop_price is None:
+            # Fallback: ATR unavailable — use fixed pct from config
+            stop_loss_pct = cfg["risk"]["stop_loss_pct"]
+            if side == "buy":
+                stop_price = round(entry_price * (1 - stop_loss_pct), 2)
+            else:
+                stop_price = round(entry_price * (1 + stop_loss_pct), 2)
 
         open_trade(
             ticker=ticker,
