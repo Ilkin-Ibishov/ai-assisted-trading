@@ -126,6 +126,7 @@
 // ---------------------------------------------------------------------------
 let currentView = 'universe';
 let currentTicker = null;
+let universeSelectedDate = new Date().toISOString().slice(0, 10); // date context for ticker detail
 let pendingCountdownInterval = null;
 let autoRefreshInterval = null;
 
@@ -400,6 +401,7 @@ async function loadUniverse() {
   if (!dateEl || !tableEl) return;
 
   const date = dateEl.value;
+  universeSelectedDate = date; // keep in sync so ticker detail uses the same date
   const mode = getMode();
 
   try {
@@ -619,7 +621,7 @@ async function renderTickerDetail() {
   if (!tk) { navigate('universe'); return; }
 
   try {
-    const data = await fetchJSON(`/api/ticker/${tk}?${modeSuffix()}`);
+    const data = await fetchJSON(`/api/ticker/${tk}?${modeSuffix('trade_date=' + universeSelectedDate)}`);
 
     // Decision header
     const dec = data.decision;
