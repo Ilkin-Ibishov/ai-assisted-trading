@@ -22,7 +22,7 @@
     }
   </script>
   <style>
-    body { font-family: 'Courier New', ui-monospace, monospace; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; }
     .spinner { border: 3px solid #2a2d3a; border-top-color: #3b82f6; border-radius: 50%;
                width: 32px; height: 32px; animation: spin 0.8s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
@@ -250,7 +250,7 @@ function tableWrap(headers, rows) {
 
 function tableRow(cells) {
   return '<tr class="border-b border-border hover:bg-panel/60">' +
-    cells.map(c => `<td class="px-3 py-2 whitespace-nowrap">${c}</td>`).join('') + '</tr>';
+    cells.map(c => `<td class="px-3 py-2">${c}</td>`).join('') + '</tr>';
 }
 
 function minutesUntil(isoStr) {
@@ -371,7 +371,7 @@ async function renderUniverse() {
         <td class="px-3 py-2 text-center">${signalIcon(tech.signal)}</td>
         <td class="px-3 py-2 text-center">${signalIcon(fund.signal)}</td>
         <td class="px-3 py-2 text-center">${avg}</td>
-        <td class="px-3 py-2 text-xs text-muted max-w-xs truncate">${news.summary || '—'}</td>
+        <td class="px-3 py-2 text-xs text-muted max-w-xs"><span class="line-clamp-2" title="${(news.summary || '').replace(/"/g, '&quot;')}">${news.summary || '—'}</span></td>
       </tr>`;
     }
 
@@ -418,7 +418,7 @@ async function renderPending() {
         fmt$(t.suggested_price),
         t.conviction ?? '—',
         t.confidence != null ? Number(t.confidence).toFixed(2) : '—',
-        `<span class="text-xs text-muted max-w-[200px] truncate inline-block">${t.primary_reason || '—'}</span>`,
+        `<span class="text-xs text-muted" title="${(t.primary_reason || '').replace(/"/g, '&quot;')}">${t.primary_reason || '—'}</span>`,
         `<span class="countdown" data-expires="${t.expires_at}">${mins}m</span>`,
         actionBtns,
       ]);
@@ -679,7 +679,16 @@ async function renderHealth() {
           <div class="bg-panel border border-border rounded p-3">Data Fresh ${statusBadge(lc.data_fresh)}</div>
         </div>
         <div class="mt-3 text-xs text-muted">Last check: ${lc.ts || '—'}</div>
-        ${lc.notes ? `<div class="mt-1 text-xs text-muted">Notes: ${lc.notes}</div>` : ''}`;
+        ${lc.notes ? (() => {
+          try {
+            const n = typeof lc.notes === 'string' ? JSON.parse(lc.notes) : lc.notes;
+            const items = Object.entries(n).map(([k, v]) => {
+              const vc = v === true ? 'text-green-400' : v === false ? 'text-red-400' : 'text-gray-300';
+              return `<span class="text-gray-500">${k}:</span> <span class="${vc}">${escHtml(String(v))}</span>`;
+            }).join(' &nbsp;·&nbsp; ');
+            return `<div class="mt-1 text-xs text-muted">${items}</div>`;
+          } catch { return `<div class="mt-1 text-xs text-muted">Notes: ${escHtml(String(lc.notes))}</div>`; }
+        })() : ''}`;
     }
 
     const killStatus = lc && lc.kill_switch_on
@@ -738,7 +747,7 @@ async function loadSchedulerStatus() {
     let jobsHtml = '';
     if (data.jobs && data.jobs.length) {
       jobsHtml = '<div class="mt-2 space-y-1">' + data.jobs.map(j =>
-        `<div class="text-xs"><span class="text-gray-300">${j.name}</span> <span class="text-muted ml-2">next: ${j.next_run || '—'}</span></div>`
+        `<div class="text-xs"><span class="text-gray-300">${j.name}</span> <span class="text-muted ml-2">next: ${j.next_run ? j.next_run.slice(0, 16) : '—'}</span></div>`
       ).join('') + '</div>';
     }
     panel.innerHTML = `
@@ -1395,7 +1404,7 @@ async function loadLogs() {
           <td class="px-3 py-2 text-xs text-gray-400 font-mono whitespace-nowrap">${escHtml(_fmtLogTs(e.ts))}</td>
           <td class="px-3 py-2 whitespace-nowrap">${_agentBadge(e.agent || '')}</td>
           <td class="px-3 py-2 text-xs font-bold text-gray-200 whitespace-nowrap">${escHtml(e.ticker || '')}</td>
-          <td class="px-3 py-2 text-xs text-gray-500 whitespace-nowrap">${escHtml(e.model || '')}</td>
+          <td class="px-3 py-2 text-xs text-gray-500 whitespace-nowrap" title="${escHtml(e.model || '')}">${escHtml(shortModel(e.model || ''))}</td>
           <td colspan="3" class="px-3 py-2 text-xs text-red-400">
             <span class="font-bold">[${escHtml(e.error_type || 'ERROR')}]</span> ${escHtml(e.error || '')}
           </td>
@@ -1415,7 +1424,7 @@ async function loadLogs() {
         <td class="px-3 py-2 text-xs text-gray-400 font-mono whitespace-nowrap">${escHtml(_fmtLogTs(ts))}</td>
         <td class="px-3 py-2 whitespace-nowrap">${_agentBadge(agent)}</td>
         <td class="px-3 py-2 text-xs font-bold text-gray-200 whitespace-nowrap">${escHtml(ticker)}</td>
-        <td class="px-3 py-2 text-xs text-gray-500 whitespace-nowrap">${escHtml(model)}</td>
+        <td class="px-3 py-2 text-xs text-gray-500 whitespace-nowrap" title="${escHtml(model)}">${escHtml(shortModel(model))}</td>
         <td class="px-3 py-2 text-xs text-yellow-400 whitespace-nowrap font-mono text-right">${inTok.toLocaleString()}<span class="text-gray-600 mx-0.5">/</span>${outTok.toLocaleString()}${cached}</td>
         <td class="px-3 py-2 text-xs text-gray-400 whitespace-nowrap font-mono text-right">${latency}</td>
         <td class="px-3 py-2 text-xs text-green-400 whitespace-nowrap font-mono text-right">${cost}</td>
@@ -1447,6 +1456,12 @@ async function loadLogs() {
 function escHtml(str) {
   if (!str) return '';
   return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function shortModel(m) {
+  if (!m) return '';
+  // claude-haiku-4-5-20251001 → haiku-4-5   |   claude-sonnet-4-6 → sonnet-4-6
+  return m.replace(/^claude-/, '').replace(/-\d{8}$/, '');
 }
 
 // ---------------------------------------------------------------------------
