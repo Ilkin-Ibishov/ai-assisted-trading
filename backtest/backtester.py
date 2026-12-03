@@ -31,6 +31,7 @@ from db.db import (
     init_backtest_db as db_init_backtest_db,
     open_trade as db_open_trade,
     close_trade as db_close_trade,
+    update_position_stop as db_update_position_stop,
     insert_portfolio_snapshot as db_insert_snapshot,
     insert_backtest_run as db_insert_backtest_run,
     finish_backtest_run as db_finish_backtest_run,
@@ -42,6 +43,7 @@ from pipeline.orchestrator import (
     _create_agents,
 )
 from risk.risk_manager import PortfolioState
+from risk.exit_rules import evaluate_exit
 
 log = logging.getLogger(__name__)
 
@@ -256,8 +258,16 @@ def _check_exits(
     commission: float,
     *,
     db_path: Path | None = None,
+    cfg_exits: dict | None = None,
 ) -> float:
-    """Check all positions for stop-loss or hold-days expiry. Return commission paid."""
+    """Apply the shared exit rules (risk/exit_rules.py) to every position.
+
+    Exits: stop_loss, breakeven_stop, hold_days, time_stop. A breakeven ratchet
+    moves the stop in place without closing. Return commission paid.
+    """
+    if cfg_exits is None:
+        cfg_exits = load_config().get("exits")
+
     to_close: list[tuple[str, float, str]] = []
     total_comm = 0.0
 
@@ -267,17 +277,26 @@ def _check_exits(
         if price is None:
             continue
 
-        exit_reason: str | None = None
+        decision = evaluate_exit(
+            direction=pos.direction,
+            entry_price=pos.entry_price,
+            stop_price=pos.stop_price,
+            price=price,
+            days_held=pos.days_held,
+            hold_days_target=pos.hold_days_target,
+            cfg_exits=cfg_exits,
+        )
 
-        if pos.direction == "BUY" and price <= pos.stop_price:
-            exit_reason = "stop_loss"
-        elif pos.direction == "SELL" and price >= pos.stop_price:
-            exit_reason = "stop_loss"
-        elif pos.days_held >= pos.hold_days_target:
-            exit_reason = "hold_days"
-
-        if exit_reason is not None:
-            to_close.append((ticker, price, exit_reason))
+        if decision.exit_reason is not None:
+            to_close.append((ticker, price, decision.exit_reason))
+        elif decision.new_stop is not None and decision.new_stop != pos.stop_price:
+            log.info(
+                "BREAKEVEN %s: stop %.2f -> %.2f (close %.2f)",
+                ticker, pos.stop_price, decision.new_stop, price,
+            )
+            pos.stop_price = decision.new_stop
+            if db_path is not None and pos.trade_id > 0:
+                db_update_position_stop(pos.trade_id, decision.new_stop, db_path=db_path)
 
     for ticker, exit_price, exit_reason in to_close:
         comm = _close_position(
@@ -559,6 +578,7 @@ def run_backtest(
         total_commission += _check_exits(
             trade_date, positions, portfolio, trades_log, commission,
             db_path=_db_path,
+            cfg_exits=cfg.get("exits"),
         )
         # Accumulate realized P&L from trades closed this day
         for t in trades_log[trades_before:]:
@@ -804,6 +824,12 @@ if __name__ == "__main__":
         help="Override config risk.long_only (default: read from config, usually true)",
     )
     parser.add_argument(
+        "--baseline", action="store_true",
+        help="A/B baseline: disable hard vetoes, breakeven ratchet and time stop "
+             "(stop_loss + hold_days only). Run with and without on cached LLM "
+             "responses to measure the rules at zero API cost.",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true",
         help="Estimate API cost without making any calls",
     )
@@ -812,6 +838,14 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
     ticker_list = args.tickers.split(",") if args.tickers else None
+
+    if args.baseline:
+        from config.loader import set_config_overrides
+        set_config_overrides({
+            "vetoes": {"enabled": False},
+            "exits": {"breakeven_trigger_r": None, "time_stop_days": None},
+        })
+        log.info("BASELINE mode: vetoes off, breakeven ratchet off, time stop off")
 
     if args.dry_run:
         est = estimate_backtest_cost(
