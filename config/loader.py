@@ -26,7 +26,24 @@ def load_config() -> dict:
     is missing (intentionally not caught — startup should fail loudly).
     """
     with open(CONFIG_PATH, encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        cfg = yaml.safe_load(f)
+    for section, values in _OVERRIDES.items():
+        if isinstance(values, dict) and isinstance(cfg.get(section), dict):
+            cfg[section] = {**cfg[section], **values}
+        else:
+            cfg[section] = values
+    return cfg
+
+
+# Process-wide section overrides (e.g. backtest A/B runs). Empty in production.
+_OVERRIDES: dict = {}
+
+
+def set_config_overrides(overrides: dict) -> None:
+    """Shallow-merge *overrides* into every subsequent load_config() result."""
+    _OVERRIDES.clear()
+    _OVERRIDES.update(overrides)
+    load_config.cache_clear()
 
 
 def load_prompt(agent_key: str) -> tuple[str, str]:

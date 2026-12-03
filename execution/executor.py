@@ -329,6 +329,27 @@ def execute_auto_trade(
     return result
 
 
+def execute_exit(
+    ticker: str,
+    entry_direction: str,
+    shares: int,
+) -> OrderResult:
+    """Close an existing position with a market order.
+
+    Unlike execute_auto_trade this never records a new trade (the caller closes
+    the existing one with close_trade) and is NOT blocked by the kill switch:
+    reducing risk must always be possible.
+    """
+    broker = get_broker()
+    if not broker.is_market_open():
+        return OrderResult(
+            success=False, order_id=None, filled_price=None,
+            shares=None, error="Market is closed",
+        )
+    side = "sell" if entry_direction == "BUY" else "buy"
+    return broker.place_market_order(ticker, shares, side)
+
+
 # ---------------------------------------------------------------------------
 # Price queries
 # ---------------------------------------------------------------------------

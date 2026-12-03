@@ -6,6 +6,7 @@ Execution order per ticker:
     2. Three analysts (news, technical, fundamentals) in parallel-ready sequence
     3. Two researchers (bull, bear) synthesize analyst outputs
     4. Trader weighs both theses → BUY / SELL / HOLD
+    4b. Hard vetoes (risk/vetoes.py) can block the trade outright
     5. Risk manager approves or rejects with position sizing
     6. Broker execution via execute_auto_trade (if approved and auto_trade is enabled)
 """
@@ -28,13 +29,15 @@ from config.loader import load_config
 from db.db import (
     get_open_positions,
     insert_agent_signal,
+    insert_blocked_signal,
     insert_portfolio_snapshot,
     insert_researcher_output,
     insert_trader_decision,
 )
 from execution.executor import execute_auto_trade
 from pipeline.pipeline import get_daily_snapshot, load_ohlcv, _filter_ohlcv_before
-from risk.risk_manager import PortfolioState, evaluate_trade, check_kill_switch
+from risk.risk_manager import PortfolioState, RiskDecision, evaluate_trade, check_kill_switch
+from risk.vetoes import check_vetoes
 
 log = logging.getLogger(__name__)
 
@@ -249,6 +252,56 @@ def process_single_ticker(
         else bear_output.conviction
     )
 
+    # --- Stage 3b: Hard vetoes -------------------------------------------------
+    # One strong red flag beats the averaged consensus. Runs only for trades that
+    # could actually be placed (long_only SELLs are blocked and logged by
+    # evaluate_trade). Deterministic — replays for free on cached backtests.
+
+    _long_only = (
+        long_only if long_only is not None
+        else cfg.get("risk", {}).get("long_only", False)
+    )
+    tradable = trader_output.decision == "BUY" or (
+        trader_output.decision == "SELL" and not _long_only
+    )
+    vetoes = []
+    if tradable:
+        vetoes = check_vetoes(
+            trader_output.decision,
+            analyst_outputs=analyst_outputs,
+            regime=regime,
+            ohlcv_rows=snapshot.get("ohlcv_20d"),
+            cfg_vetoes=cfg.get("vetoes"),
+        )
+    if vetoes:
+        codes = ",".join(sorted({v.code for v in vetoes}))
+        details = "; ".join(v.detail for v in vetoes)
+        log.info("VETO %s %s: %s", trader_output.decision, ticker, details)
+        try:
+            insert_blocked_signal(
+                trade_date=trade_date,
+                ticker=ticker,
+                direction=trader_output.decision,
+                conviction=float(winning_conviction),
+                block_reason=f"veto:{codes}",
+                trader_summary=f"{trader_output.primary_reason} | {details}",
+                bull_conviction=float(bull_output.conviction),
+                bear_conviction=float(bear_output.conviction),
+                db_path=_agent_db_path(agents),
+            )
+        except Exception as exc:
+            log.warning("Failed to log veto for %s: %s", ticker, exc)
+        result["vetoes"] = [asdict(v) for v in vetoes]
+        result["risk"] = asdict(RiskDecision(
+            approved=False,
+            rejection_reason=f"veto:{codes}",
+            approved_shares=None,
+            stop_price=None,
+            notes=details,
+        ))
+        result["status"] = "vetoed"
+        return result
+
     risk_result = evaluate_trade(
         decision_str=trader_output.decision,
         ticker=ticker,
@@ -301,6 +354,12 @@ def process_single_ticker(
             )
 
     return result
+
+
+def _agent_db_path(agents: dict) -> Path | None:
+    """DB the agents write to (backtest DB in backtest mode, else None = live DB)."""
+    db_path = getattr(agents.get("trader"), "_db_path", None)
+    return db_path if isinstance(db_path, (str, Path)) else None
 
 
 # ---------------------------------------------------------------------------

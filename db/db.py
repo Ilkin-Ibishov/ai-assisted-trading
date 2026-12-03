@@ -608,6 +608,39 @@ def close_trade(
         log.error("close_trade failed for trade_id=%d: %s", trade_id, exc)
 
 
+def update_position_stop(
+    trade_id: int,
+    stop_price: float,
+    *,
+    db_path: Path | None = None,
+) -> bool:
+    """Move the stop of an open position (e.g. breakeven ratchet). Return True on success."""
+    try:
+        conn = _connect(db_path)
+        cur = conn.execute(
+            "UPDATE positions SET stop_price = ? WHERE trade_id = ?",
+            (stop_price, trade_id),
+        )
+        conn.commit()
+        conn.close()
+        return cur.rowcount > 0
+    except sqlite3.Error as exc:
+        log.error("update_position_stop failed for trade_id=%d: %s", trade_id, exc)
+        return False
+
+
+def get_trade(trade_id: int, *, db_path: Path | None = None) -> dict | None:
+    """Return one trades row as a dict, or None."""
+    try:
+        conn = _connect(db_path)
+        row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+        conn.close()
+        return dict(row) if row is not None else None
+    except sqlite3.Error as exc:
+        log.error("get_trade failed for trade_id=%d: %s", trade_id, exc)
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Query helpers
 # ---------------------------------------------------------------------------
