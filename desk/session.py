@@ -54,6 +54,14 @@ def prepare(bars: dict[str, pd.DataFrame] | None = None) -> dict:
     else:
         processed = L.process_bars(led, bars, cfg.get("exits"),
                                    kill_dd=cfg["risk"]["kill_switch_drawdown"])
+    shadow = led.get("shadow")
+    if shadow is None:
+        shadow = L.new_ledger(start_date=led["start_date"], capital=led["start_capital"])
+        shadow.update(last_processed=led["last_processed"], spy_start_close=led["spy_start_close"])
+        L.baseline_point(shadow, led["last_processed"])
+        led["shadow"] = shadow
+    else:
+        L.process_bars(shadow, bars, cfg.get("exits"), kill_dd=1.0)   # no kill switch
     L.save(led)
 
     rows = {}
@@ -138,6 +146,33 @@ def _stop_pct(df: pd.DataFrame, risk: dict) -> float:
     return round(min(max(pct, risk.get("atr_stop_min_pct", 0.03)), risk.get("atr_stop_max_pct", 0.10)), 4)
 
 
+def _book_state(book: dict, closes: dict[str, float]) -> dict:
+    eq = L.equity_at(book, closes)
+    pend = sum(o.get("dollars", 0) for o in book["pending"] if o["side"] == "BUY")
+    return {"equity": eq, "exposure": (eq - book["cash"]) + pend,
+            "sectors": {p.get("sector") for p in book["positions"].values()}
+                       | {o.get("sector") for o in book["pending"] if o["side"] == "BUY"}}
+
+
+def _buy_block_reason(book: dict, t: str, conv: int, sector, state: dict, risk: dict) -> str | None:
+    if t in book["positions"] or any(o["ticker"] == t for o in book["pending"]):
+        return "already held or pending"
+    if conv < risk["min_conviction_to_trade"]:
+        return f"conviction {conv} < {risk['min_conviction_to_trade']}"
+    if sector and sector in state["sectors"] and risk.get("max_positions_per_sector"):
+        return f"sector limit: already hold {sector}"
+    dollars = state["equity"] * min(position_pct(conv), risk["max_position_pct"])
+    if state["exposure"] + dollars > risk["max_portfolio_exposure"] * state["equity"]:
+        return f"exposure cap {risk['max_portfolio_exposure']:.0%}"
+    return None
+
+
+def _order(t, as_of, dollars, stop_pct, hold, conv, d, sector) -> dict:
+    return {"side": "BUY", "ticker": t, "decided_on": as_of, "dollars": dollars,
+            "stop_pct": stop_pct, "hold_days": hold, "conviction": conv,
+            "thesis": d.get("thesis", ""), "sector": sector}
+
+
 def decide(decisions: dict, bars: dict[str, pd.DataFrame] | None = None) -> list[dict]:
     cfg = load_config()
     risk = cfg["risk"]
@@ -152,9 +187,10 @@ def decide(decisions: dict, bars: dict[str, pd.DataFrame] | None = None) -> list
         bars = fetch_bars(_universe(cfg) + ["SPY"], period="1y")
 
     eq = snap["account"]["equity"]
-    exposure_dollars = snap["account"]["exposure"] * eq
-    held_sectors = {p.get("sector") for p in led["positions"].values()} | \
-                   {o.get("sector") for o in led["pending"] if o["side"] == "BUY"}
+    closes = {t: float(df["close"].iloc[-1]) for t, df in bars.items()}
+    shadow = led["shadow"]
+    main_state = _book_state(led, closes)
+    sh_state = _book_state(shadow, closes)
     results = []
 
     for d in decisions["decisions"]:
@@ -179,18 +215,11 @@ def decide(decisions: dict, bars: dict[str, pd.DataFrame] | None = None) -> list
             else:
                 led["pending"].append({"side": "EXIT", "ticker": t, "decided_on": snap["as_of"]})
                 finish("approved", "exit at next open")
+            if t in led["shadow"]["positions"]:
+                led["shadow"]["pending"].append({"side": "EXIT", "ticker": t, "decided_on": snap["as_of"]})
             continue
         if action != "BUY":
             finish("rejected", "long_only: only BUY / EXIT / HOLD")
-            continue
-        if t in led["positions"] or any(o["ticker"] == t for o in led["pending"]):
-            finish("rejected", "already held or pending")
-            continue
-        if led["kill_switch"]:
-            finish("rejected", "kill switch active")
-            continue
-        if conv < risk["min_conviction_to_trade"]:
-            finish("rejected", f"conviction {conv} < {risk['min_conviction_to_trade']}")
             continue
         df = bars.get(t)
         if df is None or len(df) < 30:
@@ -199,26 +228,34 @@ def decide(decisions: dict, bars: dict[str, pd.DataFrame] | None = None) -> list
         rows = df.tail(20).reset_index(drop=True).to_dict("records")
         vetoes = check_vetoes("BUY", analyst_outputs=d.get("analysts", {}), regime=snap["regime"],
                               ohlcv_rows=rows, cfg_vetoes=cfg.get("vetoes"))
-        if vetoes:
-            finish("vetoed", "; ".join(v.detail for v in vetoes),
-                   vetoes=[v.code for v in vetoes])
-            continue
         sector = sector_of(t)
-        if sector and sector in held_sectors and risk.get("max_positions_per_sector"):
-            finish("rejected", f"sector limit: already hold {sector}")
+        stop_pct = _stop_pct(df, risk)
+        hold = int(min(max(int(d.get("hold_days", 5)), 3), 10))
+
+        # Shadow ("no vetoes") book: same rules except vetoes and kill switch.
+        sh_reason = _buy_block_reason(shadow, t, conv, sector, sh_state, risk)
+        if sh_reason is None:
+            sh_dollars = round(sh_state["equity"] * min(position_pct(conv), risk["max_position_pct"]), 2)
+            shadow["pending"].append(_order(t, snap["as_of"], sh_dollars, stop_pct, hold, conv, d, sector))
+            sh_state["exposure"] += sh_dollars
+            sh_state["sectors"].add(sector)
+        entry["shadow"] = "entered" if sh_reason is None else f"skipped: {sh_reason}"
+
+        if led["kill_switch"]:
+            finish("rejected", "kill switch active")
+            continue
+        reason = _buy_block_reason(led, t, conv, sector, main_state, risk)
+        if reason:
+            finish("rejected", reason)
+            continue
+        if vetoes:
+            finish("vetoed", "; ".join(v.detail for v in vetoes), vetoes=[v.code for v in vetoes])
             continue
         pct = min(position_pct(conv), risk["max_position_pct"])
         dollars = round(eq * pct, 2)
-        if exposure_dollars + dollars > risk["max_portfolio_exposure"] * eq:
-            finish("rejected", f"exposure cap {risk['max_portfolio_exposure']:.0%}")
-            continue
-        stop_pct = _stop_pct(df, risk)
-        hold = int(min(max(int(d.get("hold_days", 5)), 3), 10))
-        led["pending"].append({"side": "BUY", "ticker": t, "decided_on": snap["as_of"],
-                               "dollars": dollars, "stop_pct": stop_pct, "hold_days": hold,
-                               "conviction": conv, "thesis": d.get("thesis", ""), "sector": sector})
-        exposure_dollars += dollars
-        held_sectors.add(sector)
+        led["pending"].append(_order(t, snap["as_of"], dollars, stop_pct, hold, conv, d, sector))
+        main_state["exposure"] += dollars
+        main_state["sectors"].add(sector)
         finish("approved", f"${dollars:,.0f} ({pct:.0%}) at next open, stop -{stop_pct:.1%}, hold {hold}d",
                dollars=dollars, stop_pct=stop_pct, hold_days=hold)
 
@@ -245,8 +282,12 @@ def export() -> list[Path]:
     snap = json.loads(SNAP_PATH.read_text())
     OUT_DIR.mkdir(exist_ok=True)
     pos_rows = [{"ticker": t, **p} for t, p in snap["positions"].items()]
+    shadow = led.get("shadow") or L.new_ledger(led["start_date"])
+    sh_eq = {r["date"]: r["equity"] for r in shadow["equity"]}
+    eq_rows = [{**r, "no_veto_equity": sh_eq.get(r["date"])} for r in led["equity"]]
     files = {
-        "equity.csv": (led["equity"], ["date", "equity", "spy_equity", "cash", "invested", "open_positions"]),
+        "equity.csv": (eq_rows, ["date", "equity", "no_veto_equity", "spy_equity", "cash", "invested",
+                                 "open_positions"]),
         "positions.csv": (pos_rows, ["ticker", "shares", "entry_date", "entry_price", "last_close",
                                      "unrealized_pct", "stop_price", "days_held", "hold_days_target",
                                      "conviction", "sector", "thesis"]),
@@ -254,8 +295,11 @@ def export() -> list[Path]:
                                        "exit_price", "shares", "pnl", "return_pct", "days_held",
                                        "exit_reason", "conviction", "thesis"]),
         "decisions.csv": (list(reversed(led["decisions"])), ["date", "ticker", "action", "conviction",
-                                                             "status", "reason", "thesis", "bear_case",
-                                                             "sources"]),
+                                                             "status", "reason", "shadow", "thesis",
+                                                             "bear_case", "sources"]),
+        "no_veto_trades.csv": (shadow["trades"], ["trade_id", "ticker", "entry_date", "exit_date",
+                                                  "entry_price", "exit_price", "shares", "pnl",
+                                                  "return_pct", "days_held", "exit_reason"]),
         "pending.csv": (led["pending"], ["side", "ticker", "decided_on", "dollars", "stop_pct",
                                          "hold_days", "conviction", "thesis"]),
     }

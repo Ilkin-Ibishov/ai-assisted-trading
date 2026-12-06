@@ -157,8 +157,35 @@ def test_export_writes_csvs(desk):
     S.decide({"as_of": snap["as_of"], "decisions": [_decision("JPM", sources=["https://x.y"])]}, bars)
     paths = S.export()
     names = {p.name for p in paths}
-    assert names == {"equity.csv", "positions.csv", "trades.csv", "decisions.csv", "pending.csv"}
+    assert names == {"equity.csv", "positions.csv", "trades.csv", "decisions.csv", "pending.csv",
+                     "no_veto_trades.csv"}
     dec = pd.read_csv(desk / "out" / "decisions.csv")
     assert dec.loc[0, "ticker"] == "JPM" and dec.loc[0, "status"] == "approved"
     assert "x.y" in dec.loc[0, "sources"]
     assert "AAPL" in S.snapshot_markdown(json.loads((desk / "snapshot.json").read_text()))
+
+
+def test_shadow_book_takes_vetoed_trades(desk):
+    """The no-veto book enters what the vetoes block, so their value can be measured."""
+    bars = _universe_bars()
+    snap = S.prepare(bars)
+    res = S.decide({"as_of": snap["as_of"], "decisions": [
+        _decision("JPM", conv=8, analysts={"news": {"signal": -1, "confidence": 0.9}}),
+        _decision("AAPL", conv=8),
+    ]}, bars)
+    assert [r["status"] for r in res] == ["vetoed", "approved"]
+    assert all(r["shadow"] == "entered" for r in res)
+    led = L.load()
+    assert {o["ticker"] for o in led["pending"]} == {"AAPL"}
+    assert {o["ticker"] for o in led["shadow"]["pending"]} == {"JPM", "AAPL"}
+
+    nxt = pd.bdate_range(start=bars["SPY"].index[-1], periods=2)[1:]
+    for t, df in bars.items():
+        last = float(df["close"].iloc[-1])
+        bars[t] = pd.concat([df, _df(nxt, [last], open_=[last])])
+    S.prepare(bars)
+    led = L.load()
+    assert set(led["positions"]) == {"AAPL"} and set(led["shadow"]["positions"]) == {"JPM", "AAPL"}
+    S.export()
+    eq = pd.read_csv(desk / "out" / "equity.csv")
+    assert "no_veto_equity" in eq.columns and eq["no_veto_equity"].notna().all()
