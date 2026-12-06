@@ -294,7 +294,7 @@ def export() -> list[Path]:
         "trades.csv": (led["trades"], ["trade_id", "ticker", "entry_date", "exit_date", "entry_price",
                                        "exit_price", "shares", "pnl", "return_pct", "days_held",
                                        "exit_reason", "conviction", "thesis"]),
-        "decisions.csv": (list(reversed(led["decisions"])), ["date", "ticker", "action", "conviction",
+        "decisions.csv": (list(reversed(led["decisions"]))[:60], ["date", "ticker", "action", "conviction",
                                                              "status", "reason", "shadow", "thesis",
                                                              "bear_case", "sources"]),
         "no_veto_trades.csv": (shadow["trades"], ["trade_id", "ticker", "entry_date", "exit_date",
