@@ -21,26 +21,27 @@ _DEFAULT_DB_PATH = Path(os.environ.get("DB_PATH", "db/trading.db"))
 _SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 # ---------------------------------------------------------------------------
-# Cost estimation (Anthropic pricing — update if pricing changes)
+# Cost estimation — list prices per 1K tokens (verified Dec 2026:
+# Haiku 4.5 $1/$5, Sonnet 4.6 $3/$15, Gemini 2.5 Flash $0.30/$2.50 per 1M)
 # ---------------------------------------------------------------------------
 
 COST_PER_1K_INPUT: dict[str, float] = {
-    "claude-haiku-4-5-20251001": 0.00025,
+    "claude-haiku-4-5-20251001": 0.001,
     "claude-sonnet-4-6": 0.003,
     "gemini-1.5-flash": 0.0,
     "gemini-1.5-pro": 0.0,
     "gemini-2.0-flash": 0.0,
-    "gemini-2.5-flash": 0.00015,
+    "gemini-2.5-flash": 0.0003,
     "gemini-2.5-pro": 0.00125,
 }
 
 COST_PER_1K_OUTPUT: dict[str, float] = {
-    "claude-haiku-4-5-20251001": 0.00125,
+    "claude-haiku-4-5-20251001": 0.005,
     "claude-sonnet-4-6": 0.015,
     "gemini-1.5-flash": 0.0,
     "gemini-1.5-pro": 0.0,
     "gemini-2.0-flash": 0.0,
-    "gemini-2.5-flash": 0.00060,
+    "gemini-2.5-flash": 0.0025,
     "gemini-2.5-pro": 0.01000,
 }
 
