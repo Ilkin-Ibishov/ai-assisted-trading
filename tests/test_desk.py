@@ -158,7 +158,7 @@ def test_export_writes_csvs(desk):
     paths = S.export()
     names = {p.name for p in paths}
     assert names == {"equity.csv", "positions.csv", "trades.csv", "decisions.csv", "pending.csv",
-                     "no_veto_trades.csv"}
+                     "no_veto_trades.csv", "signals.csv"}
     dec = pd.read_csv(desk / "out" / "decisions.csv")
     assert dec.loc[0, "ticker"] == "JPM" and dec.loc[0, "status"] == "approved"
     assert "x.y" in dec.loc[0, "sources"]
@@ -189,3 +189,31 @@ def test_shadow_book_takes_vetoed_trades(desk):
     S.export()
     eq = pd.read_csv(desk / "out" / "equity.csv")
     assert "no_veto_equity" in eq.columns and eq["no_veto_equity"].notna().all()
+
+
+def test_signal_scoring_and_export(desk):
+    bars = _universe_bars()
+    snap = S.prepare(bars)
+    S.decide({"as_of": snap["as_of"], "decisions": [
+        _decision("JPM", action="HOLD", analysts={"news": {"signal": 1, "confidence": 0.7},
+                                                   "technical": {"signal": -1, "confidence": 0.6},
+                                                   "fundamentals": {"signal": 0, "confidence": 0.5}}),
+    ]}, bars)
+    # five more bars: JPM rises 1% a day, SPY flat
+    nxt = pd.bdate_range(start=bars["SPY"].index[-1], periods=6)[1:]
+    for t, df in bars.items():
+        last = float(df["close"].iloc[-1])
+        closes = [last * 1.01 ** (k + 1) for k in range(5)] if t == "JPM" else [last] * 5
+        bars[t] = pd.concat([df, _df(nxt, closes, open_=closes)])
+    S.prepare(bars)
+    led = L.load()
+    d = [x for x in led["decisions"] if x["ticker"] == "JPM"][0]
+    assert d["ret_1d"] == pytest.approx(0.01, abs=1e-4) and d["ret_5d"] == pytest.approx(1.01 ** 5 - 1, abs=1e-4)
+    assert d["spy_ret_5d"] == pytest.approx(0.0, abs=1e-6)
+    S.export()
+    sig = pd.read_csv(desk / "out" / "signals.csv")
+    assert set(sig.analyst) == {"news", "technical"}
+    news = sig[sig.analyst == "news"].iloc[0]
+    tech = sig[sig.analyst == "technical"].iloc[0]
+    assert news.hit_1d == 1 and news.hit_5d == 1 and news.hit_5d_excess == 1
+    assert tech.hit_5d == 0

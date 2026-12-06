@@ -34,6 +34,65 @@ def _universe(cfg: dict) -> list[str]:
     return list(cfg["universe"]["tickers"])
 
 
+# ---------------------------------------------------------------- signal scoring
+
+ANALYSTS = ("news", "technical", "fundamentals")
+
+
+def score_signals(led: dict, bars: dict[str, pd.DataFrame]) -> int:
+    """Attach realised 1- and 5-day returns (and SPY's) to past decisions.
+
+    Reference price is the decision date's close (the as-of bar the signals saw).
+    Returns how many decisions got a new score.
+    """
+    spy = bars.get("SPY")
+    n = 0
+    for d in led["decisions"]:
+        if d.get("ret_5d") is not None:
+            continue
+        df = bars.get(d["ticker"])
+        if df is None:
+            continue
+        try:
+            i = df.index.get_loc(pd.Timestamp(d["date"]))
+        except KeyError:
+            continue
+        c0 = float(df["close"].iloc[i])
+        changed = False
+        for h in (1, 5):
+            key = f"ret_{h}d"
+            if d.get(key) is None and i + h < len(df):
+                d[key] = round(float(df["close"].iloc[i + h]) / c0 - 1, 5)
+                changed = True
+                if spy is not None and pd.Timestamp(d["date"]) in spy.index:
+                    j = spy.index.get_loc(pd.Timestamp(d["date"]))
+                    if j + h < len(spy):
+                        d[f"spy_ret_{h}d"] = round(float(spy["close"].iloc[j + h]) / float(spy["close"].iloc[j]) - 1, 5)
+        n += changed
+    return n
+
+
+def signal_rows(led: dict) -> list[dict]:
+    """One row per non-zero analyst signal, with its realised outcome."""
+    rows = []
+    for d in led["decisions"]:
+        for a in ANALYSTS:
+            sig = (d.get("analysts") or {}).get(a) or {}
+            try:
+                s = int(sig.get("signal", 0))
+            except (TypeError, ValueError):
+                continue
+            if s == 0:
+                continue
+            r1, r5, spy5 = d.get("ret_1d"), d.get("ret_5d"), d.get("spy_ret_5d")
+            ex5 = None if r5 is None or spy5 is None else round(r5 - spy5, 5)
+            hit = lambda r: None if r is None or r == 0 else int((r > 0) == (s > 0))
+            rows.append({"date": d["date"], "ticker": d["ticker"], "analyst": a, "signal": s,
+                         "confidence": sig.get("confidence"), "ret_1d": r1, "ret_5d": r5,
+                         "excess_5d": ex5, "hit_1d": hit(r1), "hit_5d": hit(r5), "hit_5d_excess": hit(ex5)})
+    return rows
+
+
 # ---------------------------------------------------------------- prepare
 
 def prepare(bars: dict[str, pd.DataFrame] | None = None) -> dict:
@@ -62,6 +121,7 @@ def prepare(bars: dict[str, pd.DataFrame] | None = None) -> dict:
         led["shadow"] = shadow
     else:
         L.process_bars(shadow, bars, cfg.get("exits"), kill_dd=1.0)   # no kill switch
+    score_signals(led, bars)
     L.save(led)
 
     rows = {}
@@ -297,6 +357,8 @@ def export() -> list[Path]:
         "decisions.csv": (list(reversed(led["decisions"]))[:60], ["date", "ticker", "action", "conviction",
                                                              "status", "reason", "shadow", "thesis",
                                                              "bear_case", "sources"]),
+        "signals.csv": (signal_rows(led), ["date", "ticker", "analyst", "signal", "confidence", "ret_1d",
+                                           "ret_5d", "excess_5d", "hit_1d", "hit_5d", "hit_5d_excess"]),
         "no_veto_trades.csv": (shadow["trades"], ["trade_id", "ticker", "entry_date", "exit_date",
                                                   "entry_price", "exit_price", "shares", "pnl",
                                                   "return_pct", "days_held", "exit_reason"]),

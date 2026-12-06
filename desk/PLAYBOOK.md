@@ -14,7 +14,7 @@ the process must not drift from day to day. Rules are changed only by Ilkin.
 | State (ledger, snapshots, decisions, journal) | `C:\Programming\desk\desk\state\` — **never delete, move or git-clean** |
 | Dashboard CSVs | `C:\Programming\desk\desk\out\` |
 | Dashboard | Data artifact slug `0c1cf8e4-fa90-4d3d-b6fc-df973bedea16` — https://claude.ai/artifact/2VkpqoJShxzkQzZNUvdnpD |
-| Dataset ids → files | `equity`, `positions`, `trades`, `decisions`, `pending`, `no_veto_trades`, `crypto_equity`, `crypto_trades`, `crypto_positions`, `crypto_blocks` → `<id>.csv` |
+| Dataset ids → files | `equity`, `positions`, `trades`, `decisions`, `pending`, `no_veto_trades`, `signals`, `crypto_equity`, `crypto_trades`, `crypto_positions`, `crypto_blocks` → `<id>.csv` |
 | Capital / universe | $10,000 virtual; the 20 tickers in `config/config.yaml` |
 | Language for reports | Azerbaijani, address the user as "Ilkin" |
 
@@ -67,7 +67,7 @@ you block. Your only lever is the block list — it measures whether your judgme
   (empty `blocks` is a valid, common answer), then `desk.crypto filter <file>`.
 - **C3.** `desk.crypto export`.
 6. **Refresh the dashboard.**
-   1. Get the CSVs (six desk files on weekdays, plus the four `crypto_*` files every day) into this session's own disk: `device_stage_files` on
+   1. Get the CSVs (seven desk files on weekdays, plus the four `crypto_*` files every day) into this session's own disk: `device_stage_files` on
       `C:\Programming\desk\desk\out\<id>.csv` if that folder is connected; otherwise read them with
       `read_multiple_files` and write each one verbatim with the Write tool to `/home/claude/desk_out/<id>.csv`.
    2. `upload_asset` them to the dashboard slug (at most 10 files per call).
