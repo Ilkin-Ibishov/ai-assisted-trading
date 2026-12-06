@@ -20,8 +20,23 @@ DESK_DIR = Path(__file__).resolve().parent
 DATA_DIR = DESK_DIR / "data"
 
 
-def fetch_bars(tickers: list[str], period: str = "2y") -> dict[str, pd.DataFrame]:
-    """Download daily bars; return {ticker: df[open, high, low, close, volume]} indexed by date."""
+def fetch_bars(tickers: list[str], period: str = "2y", retries: int = 3) -> dict[str, pd.DataFrame]:
+    """Download daily bars, retrying tickers yfinance drops. Raises if any is still missing,
+    because a missing bar for a held position would skip its stop check."""
+    import time
+    out: dict[str, pd.DataFrame] = {}
+    missing = list(tickers)
+    for attempt in range(retries):
+        out.update(_download(missing, period))
+        missing = [t for t in tickers if t not in out]
+        if not missing:
+            return out
+        log.warning("retrying %s (attempt %d)", missing, attempt + 2)
+        time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"no price data for {missing} after {retries} attempts")
+
+
+def _download(tickers: list[str], period: str) -> dict[str, pd.DataFrame]:
     import yfinance as yf
 
     raw = yf.download(tickers, period=period, interval="1d", auto_adjust=False,
@@ -30,6 +45,8 @@ def fetch_bars(tickers: list[str], period: str = "2y") -> dict[str, pd.DataFrame
     for t in tickers:
         try:
             df = raw[t] if isinstance(raw.columns, pd.MultiIndex) else raw
+            if df.dropna(how="all").empty:
+                continue
         except KeyError:
             log.warning("no data for %s", t)
             continue
