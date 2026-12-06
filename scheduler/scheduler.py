@@ -15,7 +15,7 @@ import os
 import shutil
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -28,6 +28,8 @@ if _PROJECT_ROOT not in sys.path:
 from config.loader import load_config
 from db.db import (
     close_trade,
+    get_trade,
+    update_position_stop,
     expire_stale_pending_trades,
     get_latest_health_check,
     get_open_positions,
@@ -36,9 +38,10 @@ from db.db import (
     init_db,
     insert_health_check,
 )
-from execution.executor import execute_auto_trade, get_current_prices
+from execution.executor import execute_exit, get_current_prices
 from pipeline.orchestrator import run_daily_pipeline
-from risk.risk_manager import check_stop_losses
+from risk.exit_rules import evaluate_exit
+from utils.trading_calendar import get_trading_days
 from utils.telegram_bot import send_alert
 
 log = logging.getLogger(__name__)
@@ -261,10 +264,40 @@ def morning_run() -> None:
 # ---------------------------------------------------------------------------
 
 
-def stop_loss_monitor() -> None:
-    """Check open positions against current prices and exit on stop-loss breach.
+def _trading_days_held(entry_ts: str | None, today: str) -> int:
+    """Trading sessions completed after the entry date, up to *today* inclusive."""
+    if not entry_ts:
+        return 0
+    try:
+        entry_dt = datetime.fromisoformat(str(entry_ts).replace("Z", "+00:00"))
+        if entry_dt.tzinfo is None:
+            entry_dt = entry_dt.replace(tzinfo=ZoneInfo("UTC"))
+        entry_date = entry_dt.astimezone(ET).date()
+    except ValueError:
+        log.warning("Unparseable entry_ts %r — treating as 0 days held", entry_ts)
+        return 0
+    start = (entry_date + timedelta(days=1)).isoformat()
+    if start > today:
+        return 0
+    return len(get_trading_days(start, today))
 
-    Only runs during market hours (09:30-16:00 ET).
+
+def _time_exits_allowed(now_et: datetime, exits_cfg: dict) -> bool:
+    """hold_days / time_stop fire only near the close, matching close-based backtest exits."""
+    after = (exits_cfg or {}).get("time_exit_after_et", "15:45")
+    try:
+        hh, mm = (int(x) for x in str(after).split(":"))
+    except ValueError:
+        hh, mm = 15, 45
+    return now_et.hour * 60 + now_et.minute >= hh * 60 + mm
+
+
+def exit_monitor() -> None:
+    """Apply the shared exit rules (risk/exit_rules.py) to every open position.
+
+    Runs during market hours. Stops (initial and breakeven) fire any time;
+    hold_days and time_stop fire only after exits.time_exit_after_et. A
+    breakeven ratchet moves the stop in the DB without trading.
     """
     now_et = datetime.now(ET)
     minutes = now_et.hour * 60 + now_et.minute
@@ -278,58 +311,70 @@ def stop_loss_monitor() -> None:
     tickers = [p["ticker"] for p in positions]
     prices = get_current_prices(tickers)
     if not prices:
-        log.warning("Stop-loss monitor: could not fetch any prices")
+        log.warning("Exit monitor: could not fetch any prices")
         return
 
-    triggered = check_stop_losses(positions, prices)
+    exits_cfg = load_config().get("exits") or {}
+    today = now_et.strftime("%Y-%m-%d")
+    time_ok = _time_exits_allowed(now_et, exits_cfg)
 
-    for ticker in triggered:
-        pos = next((p for p in positions if p["ticker"] == ticker), None)
-        if pos is None:
-            continue
-
+    for pos in positions:
+        ticker = pos["ticker"]
         trade_id = pos.get("trade_id")
-        current_price = prices.get(ticker)
-        if trade_id is None or current_price is None:
+        price = prices.get(ticker)
+        if trade_id is None or price is None or not pos.get("entry_price"):
             continue
 
-        result = execute_auto_trade(
-            ticker=ticker,
-            direction="SELL",
-            shares=pos["shares"],
-            price=current_price,
-            conviction=10,
-            confidence=1.0,
-            primary_reason=f"Stop-loss triggered at ${current_price:.2f}",
-            hold_days=1,
-            trader_decision_id=0,
+        trade = get_trade(trade_id) or {}
+        direction = trade.get("direction") or "BUY"
+        days_held = _trading_days_held(pos.get("entry_ts"), today)
+
+        decision = evaluate_exit(
+            direction=direction,
+            entry_price=float(pos["entry_price"]),
+            stop_price=pos.get("stop_price"),
+            price=float(price),
+            days_held=days_held,
+            hold_days_target=trade.get("hold_days_target"),
+            cfg_exits=exits_cfg,
+            time_exits_allowed=time_ok,
         )
+
+        if decision.new_stop is not None and decision.new_stop != pos.get("stop_price"):
+            if update_position_stop(trade_id, decision.new_stop):
+                log.info("BREAKEVEN %s: stop -> $%.2f (price $%.2f)", ticker, decision.new_stop, price)
+                send_alert(
+                    f"STOP MOVED TO BREAKEVEN — {ticker}\n"
+                    f"New stop ${decision.new_stop:.2f} (price ${price:.2f})",
+                    level="TRADE",
+                )
+            continue
+
+        if decision.exit_reason is None:
+            continue
+
+        reason = decision.exit_reason
+        result = execute_exit(ticker, direction, int(pos["shares"]))
         if result.success:
-            exit_price = result.filled_price or current_price
-            close_trade(
-                trade_id,
-                exit_price=exit_price,
-                exit_reason="stop_loss",
-            )
-            log.warning(
-                "STOP-LOSS EXIT executed: %s at $%.2f",
-                ticker, exit_price,
-            )
+            exit_price = result.filled_price or price
+            close_trade(trade_id, exit_price=exit_price, exit_reason=reason)
+            log.warning("EXIT [%s] executed: %s at $%.2f after %d days", reason, ticker, exit_price, days_held)
             send_alert(
-                f"STOP-LOSS EXIT — {ticker}\nSold at ${exit_price:.2f}",
-                level="LOSS",
+                f"EXIT ({reason}) — {ticker}\nClosed at ${exit_price:.2f} after {days_held}d",
+                level="LOSS" if reason == "stop_loss" else "TRADE",
             )
         else:
-            log.error(
-                "STOP-LOSS ORDER FAILED for %s: %s — position still open",
-                ticker, result.error,
-            )
+            log.error("EXIT ORDER FAILED [%s] for %s: %s — position still open", reason, ticker, result.error)
             send_alert(
-                f"STOP-LOSS FAILED — {ticker}\n"
+                f"EXIT FAILED ({reason}) — {ticker}\n"
                 f"Error: {result.error}\n"
                 f"Position still open — manual action required.",
                 level="ERROR",
             )
+
+
+# Backwards-compatible name.
+stop_loss_monitor = exit_monitor
 
 
 # ---------------------------------------------------------------------------
@@ -379,11 +424,11 @@ def start_scheduler() -> None:
 
     schedule.every().day.at(health_time, tz=tz_name).do(run_health_check)
     schedule.every().day.at(run_time, tz=tz_name).do(morning_run)
-    schedule.every(5).minutes.do(stop_loss_monitor)
+    schedule.every(5).minutes.do(exit_monitor)
     schedule.every().day.at("16:15", tz=tz_name).do(daily_summary)
 
     log.info(
-        "Scheduler started: health@%s ET, pipeline@%s ET, stop-loss every 5min, summary@16:15 ET",
+        "Scheduler started: health@%s ET, pipeline@%s ET, exit monitor every 5min, summary@16:15 ET",
         health_time, run_time,
     )
 

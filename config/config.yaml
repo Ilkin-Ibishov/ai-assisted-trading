@@ -55,6 +55,23 @@ risk:
   atr_stop_max_pct:        0.10
   atr_stop_enabled:        true
 
+# Hard vetoes (risk/vetoes.py): one strong red flag blocks a trade regardless of
+# conviction. Each blocked trade is logged to blocked_signals as "veto:<codes>".
+# Set a value to null to disable that single veto; enabled: false disables all.
+vetoes:
+  enabled:                        true
+  analyst_dissent_min_confidence: 0.75   # an analyst opposing the trade at >= this confidence blocks it
+  block_counter_regime:           true   # no BUY in BEAR regime, no SELL in BULL regime
+  chase_max_atr_move:             2.0    # entry bar moved > N x ATR14 in trade direction → don't chase
+
+# Rule-based exits (risk/exit_rules.py), shared by backtest and the live monitor.
+# Set a value to null to disable that rule.
+exits:
+  breakeven_trigger_r:     1.0   # once price gains 1x initial risk, move the stop to entry
+  time_stop_days:          3     # after N trading days...
+  time_stop_max_return:    0.0   # ...exit if the return is still <= this (dead money)
+  time_exit_after_et:      "15:45"  # live: hold_days/time_stop only fire after this time (close-based, like backtest)
+
 conviction_sizing:
   high_threshold:   8
   high_pct:         0.04
